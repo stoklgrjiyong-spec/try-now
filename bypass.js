@@ -428,24 +428,58 @@ function installKillTrace() {
     traceExit('java.lang.Runtime', 'halt', [['int']]);
     traceExit('android.os.Process', 'killProcess', [['int']]);
 
-    // --- uncaught exception -> cetak, jangan biarkan mematikan senyap ---
+    // --- TANGKAP EXCEPTION ASLI yang memicu kill ---
+    function dumpThrowable(tag, e) {
+      try {
+        var s = e ? e.toString() : 'null';
+        var st = e ? Java.use('android.util.Log').getStackTraceString(e) : '';
+        log('exc', tag + ' -> ' + s + '\n' + st.split('\n').slice(0, 20).join('\n'));
+      } catch (x) { log('exc', tag + ' (gagal dump: ' + x + ')'); }
+    }
+
+    // 1) jalur final: RuntimeInit$KillApplicationHandler.uncaughtException(Thread, Throwable)
     safe(function () {
-      var Thread = Java.use('java.lang.Thread');
-      // ganti default handler
-      Java.use('java.lang.Thread').setDefaultUncaughtExceptionHandler(
-        Java.registerClass({
-          name: 'com.sidiva.Uncaught',
-          implements: [Java.use('java.lang.Thread$UncaughtExceptionHandler')],
-          methods: {
-            uncaughtException: function (t, e) {
-              log('kill', 'UNCAUGHT di ' + t + ': ' + e + '\n' + Java.use('android.util.Log').getStackTraceString(e).split('\n').slice(0,16).join('\n'));
-            }
-          }
-        }).$new()
-      );
-      log('kill', 'uncaught-exception handler dipasang');
-    }, 'kill.uncaught');
+      var K = Java.use('com.android.internal.os.RuntimeInit$KillApplicationHandler');
+      K.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (t, e) {
+        dumpThrowable('KillAppHandler', e);
+        // jangan panggil aslinya -> cegah killProcess/System.exit
+      };
+      log('exc', 'hook RuntimeInit$KillApplicationHandler');
+    }, 'exc.killapp');
+
+    // 2) jalur awal: ThreadGroup.uncaughtException(Thread, Throwable) (dipanggil sblm so.r)
+    safe(function () {
+      var TG = Java.use('java.lang.ThreadGroup');
+      TG.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (t, e) {
+        dumpThrowable('ThreadGroup<' + this.getName() + '>', e);
+        try { return this.uncaughtException(t, e); } catch (x) {}  // teruskan
+      };
+      log('exc', 'hook ThreadGroup.uncaughtException');
+    }, 'exc.tg');
+
+    // 3) handler app obfuscated (so.r) — hook nanti saat payload termuat
+    tryHookSoR();
   });
+}
+
+var SOR_DONE = false;
+function tryHookSoR() {
+  if (SOR_DONE) return true;
+  Java.perform(function () {
+    var r; try { r = Java.use('so.r'); } catch (e) { return; }
+    try {
+      r.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (t, e) {
+        try {
+          var st = e ? Java.use('android.util.Log').getStackTraceString(e) : '';
+          log('exc', 'so.r -> ' + (e ? e.toString() : 'null') + '\n' + st.split('\n').slice(0, 24).join('\n'));
+        } catch (x) {}
+        // telan: jangan diteruskan ke RuntimeInit kill
+      };
+      SOR_DONE = true;
+      log('exc', 'hook so.r.uncaughtException');
+    } catch (e) {}
+  });
+  return SOR_DONE;
 }
 
 
@@ -478,6 +512,7 @@ function boot() {
       }
     });
     if (!TAMPER_DONE) neutralizeTamperJNI();   // safety-net kalau dlopen hook terlewat
+    if (!SOR_DONE) { try { tryHookSoR(); } catch (e) {} }  // hook handler exception app
     if (!okhttpDone) { try { okhttpDone = tryHookOkHttp(); } catch (e) {} }
     if (Object.keys(seen).length >= 4 && okhttpDone) clearInterval(timer);
   }, 200);
