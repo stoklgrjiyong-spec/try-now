@@ -66,47 +66,50 @@ function needleIsIndicator(s) {
 }
 
 function installAntiFrida() {
-  // PENTING: JANGAN bail kalau tamperguard belum termuat. lib ini di-load
-  // oleh NativeForceCrash.<clinit> saat MrApplication.onCreate; hook libc
-  // harus sudah ada SEBELUM itu. Jadi pasang hook libc tanpa syarat modul.
+  // HOOK strstr/memmem DINONAKTIFKAN default. Di bionic Android 12+ strstr
+  // adalah fungsi panas yang dipanggil RenderThread; meng-attach-nya bisa
+  // memicu SIGSEGV (__strchr_chk). Deteksi tamperguard sudah di-nop di 0x17a0
+  // + dlsym-guard + connect-guard, jadi tak perlu hook strstr. Aktifkan hanya
+  // bila terpaksa: SIDIVA_STRSTR=1.
+  var ENABLE_STRSTR = false;
+  try { ENABLE_STRSTR = (typeof process !== 'undefined' && process.env && process.env.SIDIVA_STRSTR === '1'); } catch (e) {}
   var m = Process.findModuleByName(LIB.tamper);
   if (!m) log('frida', LIB.tamper + ' belum termuat — memasang hook libc lebih awal');
 
-  var strstr = getExport('libc.so', 'strstr');
-  var strcasestr = null; try { strcasestr = getExport('libc.so', 'strcasestr'); } catch (e) {}
-  var memmem = null; try { memmem = getExport('libc.so', 'memmem'); } catch (e) {}
-
-  function hookSearch(name, p, caseIns) {
-    if (!p) return;
-    Interceptor.attach(p, {
-      onEnter: function (a) {
-        try {
-          var n = a[1].readCString();
-          this.hide = needleIsIndicator(n);
-          if (this.hide) log('frida', name + ' hide needle="' + n + '"');
-        } catch (e) { this.hide = false; }
-      },
-      onLeave: function (r) { if (this.hide) r.replace(ptr(0)); }
-    });
+  if (ENABLE_STRSTR) {
+    var strstr = getExport('libc.so', 'strstr');
+    var strcasestr = null; try { strcasestr = getExport('libc.so', 'strcasestr'); } catch (e) {}
+    var memmem = null; try { memmem = getExport('libc.so', 'memmem'); } catch (e) {}
+    function hookSearch(name, p) {
+      if (!p) return;
+      Interceptor.attach(p, {
+        onEnter: function (a) {
+          try {
+            var n = a[1].readCString();
+            this.hide = needleIsIndicator(n);
+            if (this.hide) log('frida', name + ' hide needle="' + n + '"');
+          } catch (e) { this.hide = false; }
+        },
+        onLeave: function (r) { if (this.hide) r.replace(ptr(0)); }
+      });
+    }
+    hookSearch('strstr', strstr);
+    hookSearch('strcasestr', strcasestr);
+    try {
+      var pMemmem = memmem || getExport('libc.so', 'memmem');
+      Interceptor.attach(pMemmem, {
+        onEnter: function (a) {
+          try {
+            var nlen = a[3].toInt32();
+            var n = nlen > 0 && nlen < 64 ? a[2].readCString() : null;
+            this.hide = needleIsIndicator(n);
+            if (this.hide) log('frida', 'memmem hide needle="' + n + '"');
+          } catch (e) { this.hide = false; }
+        },
+        onLeave: function (r) { if (this.hide) r.replace(ptr(0)); }
+      });
+    } catch (e) {}
   }
-  hookSearch('strstr', strstr, false);
-  hookSearch('strcasestr', strcasestr, true);
-
-  // memmem(hay, haylen, needle, nlen) -> NULL bila needle = indikator
-  try {
-    var pMemmem = memmem || getExport('libc.so', 'memmem');
-    Interceptor.attach(pMemmem, {
-      onEnter: function (a) {
-        try {
-          var nlen = a[3].toInt32();
-          var n = nlen > 0 && nlen < 64 ? a[2].readCString() : null;
-          this.hide = needleIsIndicator(n);
-          if (this.hide) log('frida', 'memmem hide needle="' + n + '"');
-        } catch (e) { this.hide = false; }
-      },
-      onLeave: function (r) { if (this.hide) r.replace(ptr(0)); }
-    });
-  } catch (e) {}
 
   // prctl: kalau PT_SET_DUMPABLE dipakai utk deteksi, biarkan; log saja
   try {
@@ -126,7 +129,7 @@ function installAntiFrida() {
       }, 'void', []));
     } catch (e) {}
   });
-  log('frida', 'anti-frida: libc strstr/memmem/prctl hooked' + (m ? ' (tamperguard sudah termuat)' : ''));
+  log('frida', 'anti-frida: prctl hooked' + (ENABLE_STRSTR ? ' + strstr/memmem' : ' (strstr/memmem OFF)') + (m ? ' (tamperguard termuat)' : ''));
 }
 
 /* libtamperguard: JANGAN skip JNI_OnLoad — ia mendaftarkan native
