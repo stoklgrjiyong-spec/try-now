@@ -405,8 +405,9 @@ function installConscrypt() {
     }, 'ssl.conscrypt');
     safe(function () {
       var H = Java.use('com.android.org.conscrypt.OkHostnameVerifier');
-      H.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession').implementation = function () { return true; };
-      log('ssl', 'conscrypt hostname -> true');
+      // signature verify() beda-beda per Android; hook SEMUA overload -> true
+      H.verify.overloads.forEach(function (o) { o.implementation = function () { return true; }; });
+      log('ssl', 'conscrypt hostname -> true (' + H.verify.overloads.length + ' overload)');
     }, 'ssl.hostname');
   });
 }
@@ -434,9 +435,8 @@ function tryHookOkHttp() {
     }, 'ssl.certpinner');
     safe(function () {
       var v = Java.use('okhttp3.internal.tls.OkHostnameVerifier');
-      v.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession').implementation = function () { return true; };
-      try { v.verify.overload('java.lang.String', 'java.security.cert.X509Certificate').implementation = function () { return true; }; } catch (e) {}
-      log('ssl', 'OkHostnameVerifier -> true');
+      v.verify.overloads.forEach(function (o) { o.implementation = function () { return true; }; });
+      log('ssl', 'OkHttp OkHostnameVerifier -> true (' + v.verify.overloads.length + ')');
     }, 'ssl.hostname');
   });
   return true;
