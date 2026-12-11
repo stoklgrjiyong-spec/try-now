@@ -243,13 +243,28 @@ function neutralizeTamperJNI() {
   if (TAMPER_DONE) return;
   var mod = Process.findModuleByName(LIB.tamper);
   if (!mod) return;
-  // Offset fungsi deteksi TIDAK dipakai: nama lib & layout berubah tiap build
-  // (mis. libyfokegjkzo -> libmsqpqxiakc), hardcode offset = SIGSEGV.
-  // Deteksi pakai libc syscall@plt untuk socket/connect/close ke 127.0.0.1:27042,
-  // lalu crash-injector inline. Cukup gagalkan connect -> injector tak jalan.
+
+  // 1) Patch presisi (x64) DENGAN verifikasi signature: nop fungsi deteksi
+  //    @0x17a0 (prolog 55 48 89 e5 = push rbp; mov rbp,rsp). Kalau signature
+  //    beda (build lain), SKIP -> tak ada SIGSEGV. Deteksi adalah 1-satunya
+  //    jalan menuju crash-injector @0x1c4d, jadi menop-nya menghentikan abort.
+  if (Process.arch === 'x64') {
+    try {
+      var p17 = mod.base.add(0x17a0);
+      var b = new Uint8Array(p17.readByteArray(4));
+      if (b[0] === 0x55 && b[1] === 0x48 && b[2] === 0x89 && b[3] === 0xe5) {
+        Interceptor.replace(p17, new NativeCallback(function () { return 0; }, 'int', []));
+        log('frida', '[' + LIB.tamper + '] deteksi @0x17a0 di-nop (signature cocok)');
+      } else {
+        log('frida', '[' + LIB.tamper + '] @0x17a0 bukan prolog (build beda) — skip patch presisi');
+      }
+    } catch (e) { log('frida', 'patch 0x17a0 err: ' + e); }
+  }
+
+  // 2) Defense-in-depth (offset-free, semua build): guard dlsym + connect.
   hookConnectProbe();
   hookDlsym();
-  log('frida', '[' + LIB.tamper + '] connect-guard + dlsym-guard aktif (offset-free)');
+  log('frida', '[' + LIB.tamper + '] dlsym-guard + syscall-guard aktif');
   TAMPER_DONE = true;
 }
 
