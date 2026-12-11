@@ -394,11 +394,68 @@ function installDlopenTrace() {
 // resume watchdog lewat rpc.exports.release() / %resume (tak perlu global).
 
 /* ==================================================================
+ * 7) ANTI-KILL / DIAGNOSA: debuggable-mask + trace semua jalur "bunuh diri"
+ *    - ApplicationInfo.FLAG_DEBUGGABLE di-mask (VGuard sering cek ini)
+ *    - System.exit/Runtime.exit/Process.killProcess di-LOG dengan stacktrace
+ *    - uncaught exception handler global utk lihat exception asli
+ * ================================================================== */
+function installKillTrace() {
+  Java.perform(function () {
+    // --- spoof debuggable ---
+    safe(function () {
+      var AI = Java.use('android.content.pm.ApplicationInfo');
+      AI.isDebuggable.implementation = function () { return false; };
+      log('kill', 'ApplicationInfo.isDebuggable -> false');
+    }, 'kill.debuggable');
+
+    // --- trace System.exit / Runtime.exit / killProcess ---
+    function traceExit(cls, meth, sigs) {
+      safe(function () {
+        var C = Java.use(cls);
+        sigs.forEach(function (sig) {
+          try {
+            C[meth].overload.apply(C[meth], sig).implementation = function () {
+              var st = Java.use('android.util.Log').getStackTraceString(Java.use('java.lang.Throwable').$new());
+              log('kill', cls + '.' + meth + '(' + Array.prototype.join.call(arguments, ',') + ')\n' + st.split('\n').slice(0, 14).join('\n'));
+              // JANGAN teruskan -> cegah exit. return default.
+            };
+          } catch (e) {}
+        });
+      }, 'kill.' + cls + '.' + meth);
+    }
+    traceExit('java.lang.System', 'exit', [['int']]);
+    traceExit('java.lang.Runtime', 'exit', [['int']]);
+    traceExit('java.lang.Runtime', 'halt', [['int']]);
+    traceExit('android.os.Process', 'killProcess', [['int']]);
+
+    // --- uncaught exception -> cetak, jangan biarkan mematikan senyap ---
+    safe(function () {
+      var Thread = Java.use('java.lang.Thread');
+      // ganti default handler
+      Java.use('java.lang.Thread').setDefaultUncaughtExceptionHandler(
+        Java.registerClass({
+          name: 'com.sidiva.Uncaught',
+          implements: [Java.use('java.lang.Thread$UncaughtExceptionHandler')],
+          methods: {
+            uncaughtException: function (t, e) {
+              log('kill', 'UNCAUGHT di ' + t + ': ' + e + '\n' + Java.use('android.util.Log').getStackTraceString(e).split('\n').slice(0,16).join('\n'));
+            }
+          }
+        }).$new()
+      );
+      log('kill', 'uncaught-exception handler dipasang');
+    }, 'kill.uncaught');
+  });
+}
+
+
+/* ==================================================================
  * boot
  * ================================================================== */
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installConscrypt();          // platform TLS — aman dipanggil awal
+  installKillTrace();          // debuggable-mask + trace System.exit/uncaught
   installPackerTrace();
   installDlopenTrace();
   armWatchdogGate();
