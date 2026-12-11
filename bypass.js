@@ -117,10 +117,8 @@ function installAntiFrida() {
     }});
   } catch (e) {}
 
-  // triggerCrash -> no-op (entry point saat watchdog mendeteksi anomali).
-  // lib di-strip; symbol-nya tidak ter-export, jadi enumerateExports jarang
-  // menemukannya. Watchdog tetap dilumpuhkan lewat strstr/memmem di atas.
-  var crashFns = m.enumerateExports().filter(function (s) { return s.name && s.name.indexOf('triggerCrash') !== -1; });
+  // triggerCrash -> no-op. m bisa null (lib belum termuat) -> jangan akses.
+  var crashFns = (m ? m.enumerateExports() : []).filter(function (s) { return s.name && s.name.indexOf('triggerCrash') !== -1; });
   crashFns.forEach(function (s) {
     try {
       Interceptor.replace(s.address, new NativeCallback(function () {
@@ -128,7 +126,29 @@ function installAntiFrida() {
       }, 'void', []));
     } catch (e) {}
   });
-  log('frida', 'anti-frida watchdog hooked (strstr/memmem/prctl; ' + crashFns.length + ' triggerCrash export)');
+  log('frida', 'anti-frida: libc strstr/memmem/prctl hooked' + (m ? ' (tamperguard sudah termuat)' : ''));
+}
+
+/* NEUTRALISASI libtamperguard: crash injector-nya pakai raw syscall
+ * (tgkill/kill/exit_group + ud2), tak bisa dicegat via libc. Deteksi ada di
+ * JNI_OnLoad. Trik: saat android_dlopen_ext mengembalikan libtamperguard,
+ * timpa entry JNI_OnLoad agar langsung return JNI_VERSION_1_6 (0x10006)
+ * -> tak ada deteksi, tak ada watchdog, tak ada abort.
+ */
+var TAMPER_DONE = false;
+function neutralizeTamperJNI() {
+  if (TAMPER_DONE) return;
+  var mod = Process.findModuleByName(LIB.tamper);
+  if (!mod) return;
+  var jni; try { jni = mod.findExportByName('JNI_OnLoad'); } catch (e) { jni = null; }
+  if (!jni) return;
+  try {
+    Interceptor.replace(jni, new NativeCallback(function () {
+      log('frida', '[' + LIB.tamper + '] JNI_OnLoad dinetralkan -> 0x10006 (watchdog OFF)');
+      return 0x10006; // JNI_VERSION_1_6
+    }, 'int', ['pointer', 'pointer']));
+    TAMPER_DONE = true;
+  } catch (e) { log('frida', 'gagal netralkan JNI_OnLoad: ' + e); }
 }
 
 /* ==================================================================
@@ -359,11 +379,16 @@ function installDlopenTrace() {
     Interceptor.attach(p, {
       onEnter: function (a) { try { this.p = a[0].readCString(); } catch (e) { this.p = null; } },
       onLeave: function (r) {
-        if (this.p && /tamperguard|libchecks|vosWrapper|nativelib|native-lib/.test(this.p))
+        if (!this.p) return;
+        if (/tamperguard|libchecks|vosWrapper|nativelib|native-lib/.test(this.p))
           log('dlopen', fn + '("' + this.p + '") -> ' + r);
+        // JNI_OnLoad dipanggil ART SETELAH dlopen kembali -> netralkan tepat di sini
+        if (/tamperguard/.test(this.p)) neutralizeTamperJNI();
       }
     });
   });
+  // fallback: kalau sudah termuat sebelum hook dlopen terpasang
+  neutralizeTamperJNI();
 }
 
 // resume watchdog lewat rpc.exports.release() / %resume (tak perlu global).
@@ -395,9 +420,10 @@ function boot() {
         if (n === LIB.tamper) installAntiFrida();
       }
     });
+    if (!TAMPER_DONE) neutralizeTamperJNI();   // safety-net kalau dlopen hook terlewat
     if (!okhttpDone) { try { okhttpDone = tryHookOkHttp(); } catch (e) {} }
     if (Object.keys(seen).length >= 4 && okhttpDone) clearInterval(timer);
-  }, 500);
+  }, 200);
 
   // hentikan polling setelah 60 dtk walau belum lengkap (jangan bocor)
   setTimeout(function () { clearInterval(timer); }, 60000);
