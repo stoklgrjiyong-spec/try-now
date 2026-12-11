@@ -61,7 +61,7 @@ Cara cepat hanya "debuggable" (Membuka CA user untuk anti-SSL-pinning):
 
 ```bash
 # device/emulator root, frida-server jalan
-frida -U -f com.toko.xl -l bypass/README.md/../bypass.js --no-pause
+frida -U -f com.toko.xl -l bypass.js
 ```
 
 `bypass.js` akan:
@@ -96,7 +96,7 @@ port default `27042`, dan string agent di maps/threads proses app.
    adb shell "su -c 'chmod 755 /data/local/tmp/fs'"
    adb shell "su -c '/data/local/tmp/fs -l 127.0.0.1:13337 &'"
    adb forward tcp:13337 tcp:13337
-   frida -H 127.0.0.1:13337 -f com.toko.xl -l bypass.js --no-pause
+   frida -H 127.0.0.1:13337 -f com.toko.xl -l bypass.js
    ```
    (vector string agent di dalam proses ditangani `bypass.js` — hook `strstr`/`memmem`.)
 

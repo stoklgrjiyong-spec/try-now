@@ -7,12 +7,14 @@
  *   - V-Key VOS             : libvosWrapperEx.so (code virtualization)
  *   - SSL/cert pinning      : TrustManager + OkHttp CertificatePinner + native getSSLKey
  *
- * Cara pakai:
+ * Cara pakai (Frida 17 — flag --no-pause TIDAK ada lagi; resume otomatis):
  *   # frida-server rename + port acak (lihat README), lalu:
  *   adb forward tcp:13337 tcp:13337
- *   frida -H 127.0.0.1:13337 -f com.toko.xl -l bypass.js --no-pause
- *   # HP/emulator via USB biasa:
- *   frida -U -f com.toko.xl -l bypass.js --no-pause
+ *   frida -H 127.0.0.1:13337 -f com.toko.xl -l bypass.js
+ *   # HP/emulator via USB biasa (emulator):
+ *   frida -U -f com.toko.xl -l bypass.js
+ *   # Kalau perlu tahan watchdog sampai hook siap, pakai --pause lalu %resume:
+ *   frida -U -f com.toko.xl -l bypass.js --pause
  *
  * Env opsional (race watchdog):
  *   SIDIVA_HOLD=1   -> thread watchdog ditahan (busy-wait) sampai kamu %resume,
@@ -27,6 +29,13 @@
 /* ============================ helper ============================ */
 function log(tag, msg) { console.log('[' + tag + '] ' + msg); }
 function safe(fn, name) { try { fn(); } catch (e) { log('ERR', name + ': ' + e); } }
+
+// Frida 17 menghapus Module.getExportByName(); kompatibel 16 & 17.
+function getExport(mod, name) {
+  if (typeof Module.getGlobalExportByName === 'function')
+    return Module.getGlobalExportByName(name);   // Frida 17
+  return Module.getExportByName(mod, name);       // Frida <=16
+}
 
 var LIB = {
   checks:    'libchecks.so',
@@ -61,7 +70,7 @@ function installAntiFrida() {
   if (!m) return log('frida', LIB.tamper + ' belum dimuat (watchdog mungkin disabled)');
 
   // strstr(haystack, needle) -> NULL bila needle = indikator
-  var pStrstr = Module.getExportByName('libc.so', 'strstr');
+  var pStrstr = getExport('libc.so', 'strstr');
   Interceptor.attach(pStrstr, {
     onEnter: function (a) {
       try {
@@ -75,7 +84,7 @@ function installAntiFrida() {
 
   // memmem(hay, haylen, needle, nlen) -> NULL bila needle = indikator
   try {
-    var pMemmem = Module.getExportByName('libc.so', 'memmem');
+    var pMemmem = getExport('libc.so', 'memmem');
     Interceptor.attach(pMemmem, {
       onEnter: function (a) {
         try {
@@ -91,23 +100,25 @@ function installAntiFrida() {
 
   // prctl: kalau PT_SET_DUMPABLE dipakai utk deteksi, biarkan; log saja
   try {
-    var pPrctl = Module.getExportByName('libc.so', 'prctl');
+    var pPrctl = getExport('libc.so', 'prctl');
     Interceptor.attach(pPrctl, { onEnter: function (a) {
       // PR_SET_DUMPABLE=4 -> biarkan dumpable=1
       if (a[0].toInt32() === 4) a[1] = ptr(1);
     }});
   } catch (e) {}
 
-  // triggerCrash -> no-op (entry point saat watchdog mendeteksi anomali)
-  var logFn = m.enumerateSymbols().filter(function (s) { return s.name && s.name.indexOf('triggerCrash') !== -1; });
-  logFn.forEach(function (s) {
+  // triggerCrash -> no-op (entry point saat watchdog mendeteksi anomali).
+  // lib di-strip; symbol-nya tidak ter-export, jadi enumerateExports jarang
+  // menemukannya. Watchdog tetap dilumpuhkan lewat strstr/memmem di atas.
+  var crashFns = m.enumerateExports().filter(function (s) { return s.name && s.name.indexOf('triggerCrash') !== -1; });
+  crashFns.forEach(function (s) {
     try {
       Interceptor.replace(s.address, new NativeCallback(function () {
         log('frida', 'triggerCrash() di-suppress @' + s.address);
       }, 'void', []));
     } catch (e) {}
   });
-  log('frida', 'anti-frida watchdog hooked (' + logFn.length + ' triggerCrash)');
+  log('frida', 'anti-frida watchdog hooked (strstr/memmem/prctl; ' + crashFns.length + ' triggerCrash export)');
 }
 
 /* ==================================================================
@@ -123,14 +134,8 @@ function pathIsRoot(p) {
 }
 
 function installAntiRoot() {
-  var pOpen    = Module.getExportByName('libc.so', 'open');
-  var pOpenat  = Module.getExportByName('libc.so', 'openat');
-  var pFopen   = Module.getExportByName('libc.so', 'fopen');
-  var pAccess  = Module.getExportByName('libc.so', 'access');
-  var pStat    = Module.getExportByName('libc.so', 'stat');
-
   function hideOnOpen(name, pathIdx, retType) {
-    Interceptor.attach(Module.getExportByName('libc.so', name), {
+    Interceptor.attach(getExport('libc.so', name), {
       onEnter: function (a) { try { this.p = a[pathIdx].readCString(); } catch (e) { this.p = null; } },
       onLeave: function (r) {
         if (pathIsRoot(this.p)) {
@@ -150,17 +155,16 @@ function installAntiRoot() {
   var checks = Process.findModuleByName(LIB.checks);
   if (checks) {
     // findSuidSgidFiles / checkForSuFilesNative / checkForVncSshTelnet -> kembalikan list kosong / false
-    ['checkForSuFilesNative', 'findSuidSgidFiles', 'checkForVncSshTelnet', 'listPortUsing']
+    ['checkForSuFilesNative', 'findSuidSgidFiles', 'checkForVncSshTelnet', 'listPortUsing', 'scan_root']
       .forEach(function (n) {
-        checks.enumerateSymbols().filter(function (s) { return s.name && s.name.indexOf(n) !== -1; })
+        checks.enumerateExports().filter(function (s) { return s.name && s.name.indexOf(n) !== -1; })
           .forEach(function (s) {
             try {
               // cegah "curiga": laporkan tidak ada temuan
               Interceptor.attach(s.address, {
                 onLeave: function (r) {
-                  // jboolean / array: paksa null/false
-                  if (s.name.indexOf('checkForSuFilesNative') !== -1 || s.name.indexOf('checkForVnc') !== -1)
-                    r.replace(ptr(0));
+                  // jboolean -> false; jobject/jarray -> null
+                  if (/checkForSuFilesNative|checkForVnc/.test(s.name)) r.replace(ptr(0));
                 }
               });
               log('root', 'hooked ' + s.name);
@@ -178,7 +182,7 @@ function installAntiRoot() {
 function installAntiTamper() {
   var checks = Process.findModuleByName(LIB.checks);
   if (checks) {
-    checks.enumerateSymbols()
+    checks.enumerateExports()
       .filter(function (s) { return s.name && s.name.indexOf('validateFunctionPointer') !== -1; })
       .forEach(function (s) {
         try {
@@ -200,44 +204,54 @@ function installAntiTamper() {
  *    - OkHttp CertificatePinner.check -> no-op
  *    - hook native getSSLKey/getSSLKey2 (di libnative-lib / VOS) untuk LOG key
  * ================================================================== */
-function installJavaSsl() {
+// Dipanggil AWAL: hanya platform Conscrypt (selalu ada, tak butuh payload).
+function installConscrypt() {
   Java.perform(function () {
-    // --- TrustManager generik ---
     safe(function () {
-      var X509TrustManager = Java.use('javax.net.ssl.X509TrustManager');
-      var SSLContext = Java.use('javax.net.ssl.SSLContext');
-      var TrustManager = Java.registerClass({
-        name: 'com.sidiva.TrustAll',
-        implements: [X509TrustManager],
-        methods: {
-          checkClientTrusted: function () {},
-          checkServerTrusted: function () {},
-          getAcceptedIssuers: function () { return []; }
-        }
+      var TMI = Java.use('com.android.org.conscrypt.TrustManagerImpl');
+      // checkTrustedRecursive(...) -> kembalikan list kosong = "tidak ada masalah"
+      TMI.checkTrustedRecursive.overloads.forEach(function (o) {
+        o.implementation = function () { return Java.use('java.util.ArrayList').$new(); };
       });
-      var ctx = SSLContext.getInstance('TLS');
-      ctx.init(null, [TrustManager.$new()], null);
-      Java.use('javax.net.ssl.HttpsURLConnection').setDefaultSSLSocketFactory(ctx.getSocketFactory());
-      log('ssl', 'default SSLContext -> trust-all');
-    }, 'ssl.trustmanager');
+      log('ssl', 'conscrypt TrustManagerImpl -> accept-all');
+    }, 'ssl.conscrypt');
+    safe(function () {
+      var H = Java.use('com.android.org.conscrypt.OkHostnameVerifier');
+      H.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession').implementation = function () { return true; };
+      log('ssl', 'conscrypt hostname -> true');
+    }, 'ssl.hostname');
+  });
+}
 
-    // --- OkHttp CertificatePinner (jika dipakai) ---
+// OkHttp hanya ada SETELAH payload dex di-decrypt -> hook saat kelas muncul.
+// Mengembalikan true bila sudah berhasil (untuk berhenti polling).
+function tryHookOkHttp() {
+  if (Java.available && Java.androidVersion) {
+    var ok = false;
+    try { Java.use('okhttp3.CertificatePinner'); ok = true; } catch (e) {}
+    if (!ok) return false;
+  } else return false;
+
+  Java.perform(function () {
     safe(function () {
       var CP = Java.use('okhttp3.CertificatePinner');
       CP.check.overload('java.lang.String', 'java.util.List').implementation = function (host, pins) {
-        try { log('ssl', 'CertificatePinner.check(' + host + ', ' + pins + ') -> bypass'); } catch (e) {}
+        log('ssl', 'CertificatePinner.check(' + host + ') -> bypass');
       };
+      // OkHttp 4.x internal API
+      try {
+        CP['check$okhttp'].overload('java.lang.String', 'java.util.function.Function').implementation = function () {};
+      } catch (e) {}
       log('ssl', 'okhttp3.CertificatePinner.check bypassed');
     }, 'ssl.certpinner');
-
-    // --- OkHostnameVerifier ---
     safe(function () {
       var v = Java.use('okhttp3.internal.tls.OkHostnameVerifier');
       v.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession').implementation = function () { return true; };
-      v.verify.overload('java.lang.String', 'java.security.cert.X509Certificate').implementation = function () { return true; };
+      try { v.verify.overload('java.lang.String', 'java.security.cert.X509Certificate').implementation = function () { return true; }; } catch (e) {}
       log('ssl', 'OkHostnameVerifier -> true');
     }, 'ssl.hostname');
   });
+  return true;
 }
 
 // native getSSLKey* -> log nilainya (membuktikan key terbaca)
@@ -265,18 +279,11 @@ function hookNativeSecrets() {
 /* ==================================================================
  * 5) Packer / VOS: hook loadLibrary & llvai/mrxki untuk urutan init
  * ================================================================== */
+// JANGAN override System.loadLibrary: memanggilnya dari bridge Frida membuat
+// pencarian lib pindah ke system classloader -> "Library native-lib not found"
+// -> SIGABRT. Cukup pantau modul native lewat polling (lihat boot()).
 function installPackerTrace() {
-  safe(function () {
-    var System = Java.use('java.lang.System');
-    System.loadLibrary.implementation = function (name) {
-      log('packer', 'System.loadLibrary("' + name + '")');
-      var r = this.loadLibrary(name);
-      setTimeout(function () {
-        if (name === 'nativelib') { installAntiFrida(); installAntiRoot(); installAntiTamper(); hookNativeSecrets(); }
-      }, 0);
-      return r;
-    };
-  }, 'packer.loadLibrary');
+  log('packer', 'loadLibrary tidak di-hook (pakai polling modul)');
 }
 
 /* ==================================================================
@@ -293,9 +300,8 @@ var released = !HOLD_WATCHDOG;
 var heldThreads = [];
 
 function armWatchdogGate() {
-  var libc = Process.getModuleByName('libc.so');
-  var pCreate = libc.getExportByName('pthread_create');
-  var pDetach = libc.getExportByName('pthread_detach');
+  var pCreate = getExport('libc.so', 'pthread_create');
+  var pDetach = getExport('libc.so', 'pthread_detach');
 
   // pthread_create(pthread_t *thr, attr, start_routine, arg)
   Interceptor.attach(pCreate, {
@@ -339,7 +345,7 @@ function holdIfWatchdogThread(ctx) {
 
 function installDlopenTrace() {
   ['dlopen', 'android_dlopen_ext'].forEach(function (fn) {
-    var p; try { p = Module.getExportByName(null, fn); } catch (e) { return; }
+    var p; try { p = getExport(null, fn); } catch (e) { return; }
     Interceptor.attach(p, {
       onEnter: function (a) { try { this.p = a[0].readCString(); } catch (e) { this.p = null; } },
       onLeave: function (r) {
@@ -357,7 +363,7 @@ global.__resume = function () { released = true; log('race', 'resume: watchdog g
  * ================================================================== */
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
-  installJavaSsl();
+  installConscrypt();          // platform TLS — aman dipanggil awal
   installPackerTrace();
   installDlopenTrace();
   armWatchdogGate();
@@ -366,8 +372,9 @@ function boot() {
   installAntiRoot();
   installAntiTamper();
 
-  // polling: hook native ketika modul muncul belakangan (payload decrypt)
+  // polling: hook native + OkHttp ketika muncul belakangan (payload decrypt)
   var seen = {};
+  var okhttpDone = false;
   var timer = setInterval(function () {
     [LIB.checks, LIB.tamper, LIB.vos, LIB.nativelib].forEach(function (n) {
       if (!seen[n] && Process.findModuleByName(n)) {
@@ -378,8 +385,12 @@ function boot() {
         if (n === LIB.tamper) installAntiFrida();
       }
     });
-    if (Object.keys(seen).length >= 4) clearInterval(timer);
+    if (!okhttpDone) { try { okhttpDone = tryHookOkHttp(); } catch (e) {} }
+    if (Object.keys(seen).length >= 4 && okhttpDone) clearInterval(timer);
   }, 500);
+
+  // hentikan polling setelah 60 dtk walau belum lengkap (jangan bocor)
+  setTimeout(function () { clearInterval(timer); }, 60000);
 }
 
 setImmediate(function () {
