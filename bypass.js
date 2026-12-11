@@ -421,10 +421,11 @@ function installDlopenTrace() {
  * ================================================================== */
 function installKillTrace() {
   Java.perform(function () {
-    // --- spoof debuggable ---
+    // --- spoof debuggable (isDebuggable() bisa tak ada di beberapa API) ---
     safe(function () {
       var AI = Java.use('android.content.pm.ApplicationInfo');
-      AI.isDebuggable.implementation = function () { return false; };
+      var m = AI.isDebuggable.overloads[0];
+      m.implementation = function () { return false; };
       log('kill', 'ApplicationInfo.isDebuggable -> false');
     }, 'kill.debuggable');
 
