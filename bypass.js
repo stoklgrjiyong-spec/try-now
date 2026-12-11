@@ -166,32 +166,77 @@ function hookDlsym() {
   log('dlsym', 'dlsym-guard aktif (sembunyikan symbol frida/gum)');
 }
 
-// Blok syscall connect() ke 127.0.0.1:27042 (port Frida) -> deteksi gagal.
+// Guard di level libc syscall() — deteksi tamperguard (0x17a0) memakai
+// syscall@plt untuk openat/read/connect (BUKAN libc open/read langsung).
+//   - connect ke 127.0.0.1:27042 (port Frida) -> gagalkan
+//   - read dari /proc/self/status -> TracerPid=0 ; /proc/self/maps -> buang
+//     baris frida/gum (JAGA panjang buffer)
 var CONNECT_HOOKED = false;
+var PROC_FD = {}; // fd -> 'maps' | 'status'
+var SYS = {
+  x64:   { read: 0,  close: 3,  connect: 42,  openat: 257 },
+  arm64: { read: 63, close: 57, connect: 203, openat: 56  },
+  ia32:  { read: 3,  close: 6,  connect: 362, openat: 295 },
+  arm:   { read: 3,  close: 6,  connect: 283, openat: 322 }
+};
 function hookConnectProbe() {
   if (CONNECT_HOOKED) return;
   var p; try { p = getExport('libc.so', 'syscall'); } catch (e) { return; }
-  var SYS_connect = { x64: 42, arm64: 203, ia32: 362, arm: 283 };
+  var t = SYS[Process.arch] || SYS.x64;
   Interceptor.attach(p, {
     onEnter: function (a) {
-      this.nr = a[0].toInt32();
-      this.isConn = false;
-      if (this.nr === SYS_connect[Process.arch] || this.nr === 42 || this.nr === 203) {
-        try {
-          var sa = a[1]; // struct sockaddr*
-          if (sa && sa.readU16() === 2) { // AF_INET
+      var nr = a[0].toInt32(); this.nr = nr;
+      this.isConn = false; this.isOpen = false; this.kind = null;
+      this.rfd = -1; this.buf = null; this.cfd = -1;
+      if (nr === t.connect) {
+        try { var sa = a[1];
+          if (sa && sa.readU16() === 2) {
             var port = (sa.add(2).readU8() << 8) | sa.add(3).readU8();
-            if (port === 27042) { this.isConn = true; log('syscall', 'connect ke 127.0.0.1:27042 dicegat'); }
+            if (port === 27042) { this.isConn = true; log('syscall', 'connect 127.0.0.1:27042 dicegat'); }
           }
         } catch (e) {}
+      } else if (nr === t.openat) {
+        try { var k = procKind(a[2].readCString()); if (k) { this.isOpen = true; this.kind = k; } } catch (e) {}
+      } else if (nr === t.read) {
+        var fd = a[1].toInt32();
+        if (PROC_FD[fd]) { this.rfd = fd; this.buf = a[2]; this.kind = PROC_FD[fd]; }
+      } else if (nr === t.close) {
+        this.cfd = a[1].toInt32();
       }
     },
     onLeave: function (r) {
-      if (this.isConn) r.replace(ptr(-111)); // -ECONNREFUSED
+      if (this.isConn) { r.replace(ptr(-111)); return; }
+      if (this.isOpen) { if (r.toInt32() > 0) PROC_FD[r.toInt32()] = this.kind; return; }
+      if (this.cfd >= 0) { try { delete PROC_FD[this.cfd]; } catch (e) {} return; }
+      if (!this.kind || !this.buf) return;
+      var n = r.toInt32(); if (n <= 0) return;
+      try {
+        var bytes = this.buf.readByteArray(n); if (!bytes) return;
+        var arr = new Uint8Array(bytes);
+        if (this.kind === 'status') {
+          var s = ''; for (var i = 0; i < arr.length; i++) s += (arr[i] === 0 ? '\n' : String.fromCharCode(arr[i]));
+          var m = /(TracerPid:\s*)(\d+)/.exec(s);
+          if (m && m[2] !== '0') {
+            var st = m.index + m[1].length;
+            for (var d = 0; d < m[2].length; d++) arr[st + d] = (d === 0 ? 0x30 : 0x20);
+            this.buf.writeByteArray(arr);
+          }
+        } else {
+          var ls = 0;
+          for (var j = 0; j <= arr.length; j++) {
+            if (j === arr.length || arr[j] === 0x0a) {
+              var seg = ''; for (var k = ls; k < j; k++) seg += String.fromCharCode(arr[k]);
+              if (lineIsIndicator(seg)) for (var k2 = ls; k2 < j; k2++) arr[k2] = 0x20;
+              ls = j + 1;
+            }
+          }
+          this.buf.writeByteArray(arr);
+        }
+      } catch (e) {}
     }
   });
   CONNECT_HOOKED = true;
-  log('syscall', 'connect-guard (@27042) aktif');
+  log('syscall', 'syscall-guard aktif (connect@27042 + scrub /proc maps/status)');
 }
 
 function neutralizeTamperJNI() {
@@ -241,66 +286,15 @@ function lineIsIndicator(line) {
 }
 function installMapsSanitizer() {
   if (MAPS_DONE) return; MAPS_DONE = true;
-  try {
-    var pOpen = getExport('libc.so', 'open'), pOpenat = getExport('libc.so', 'openat');
-    Interceptor.attach(pOpen, {
-      onEnter: function (a) { try { this.p = a[0].readCString(); } catch (e) { this.p = null; } },
-      onLeave: function (r) { var k = procKind(this.p); if (k && r.toInt32() > 0) MAPS_FDS[r.toInt32()] = k; }
-    });
-    Interceptor.attach(pOpenat, {
-      onEnter: function (a) { try { this.p = a[1].readCString(); } catch (e) { this.p = null; } },
-      onLeave: function (r) { var k = procKind(this.p); if (k && r.toInt32() > 0) MAPS_FDS[r.toInt32()] = k; }
-    });
-    // scrub read(fd,...) saat fd = maps/status
-    ['read', 'pread64'].forEach(function (fn) {
-      var p; try { p = getExport('libc.so', fn); } catch (e) { return; }
-      Interceptor.attach(p, {
-        onLeave: function (r) {
-          var n = r.toInt32(); if (n <= 0) return;
-          var kind = MAPS_FDS[this.fd]; if (!kind) return;
-          try {
-            var buf = this.buf;
-            var bytes = buf.readByteArray(n);
-            if (!bytes) return;
-            var arr = new Uint8Array(bytes);
-            if (kind === 'status') {
-              // TracerPid:\t<num>  ->  TracerPid:\t0   (JAGA panjang dengan spasi)
-              var s = '';
-              for (var i2 = 0; i2 < arr.length; i2++) s += (arr[i2] === 0 ? '\n' : String.fromCharCode(arr[i2]));
-              var re = /(TracerPid:\s*)(\d+)/;
-              var m = re.exec(s);
-              if (m && m[2] !== '0') {
-                // ganti digit tracerid jadi '0' + spasi, posisi byte sama
-                var startIdx = m.index + m[1].length;
-                for (var d = 0; d < m[2].length; d++) arr[startIdx + d] = (d === 0 ? 0x30 : 0x20);
-                buf.writeByteArray(arr);
-              }
-            } else {
-              // maps/smaps: kosongkan (spasi) baris indikator, JAGA panjang
-              var lineStart = 0;
-              for (var j = 0; j <= arr.length; j++) {
-                if (j === arr.length || arr[j] === 0x0a) {
-                  var seg = '';
-                  for (var k = lineStart; k < j; k++) seg += String.fromCharCode(arr[k]);
-                  if (lineIsIndicator(seg)) for (var k2 = lineStart; k2 < j; k2++) arr[k2] = 0x20;
-                  lineStart = j + 1;
-                }
-              }
-              buf.writeByteArray(arr);
-            }
-          } catch (e) {}
-        },
-        onEnter: function (a) { this.fd = a[0].toInt32(); this.buf = a[1]; }
-      });
-    });
-    log('proc', 'maps/smaps/status sanitizer aktif (TracerPid=0)');
-  } catch (e) { log('proc', 'maps sanitizer gagal: ' + e); }
+  // CATATAN: scrub /proc dilakukan di hook syscall() (hookConnectProbe),
+  // karena deteksi memakai syscall@plt, bukan libc open/read. Di sini hanya
+  // blok ptrace(PTRACE_TRACEME) anti-debug.
   // ptrace(PTRACE_TRACEME) anti-debug -> pura-pura sukses
   try {
     var pPtrace = getExport('libc.so', 'ptrace');
     Interceptor.attach(pPtrace, {
       onEnter: function (a) {
-        if (a[0].toInt32() === 0) { // PTRACE_TRACEME
+        if (a[0].toInt32() === 0) {
           log('proc', 'ptrace(PTRACE_TRACEME) diblok');
           this.blk = true;
         }
@@ -309,6 +303,7 @@ function installMapsSanitizer() {
     });
   } catch (e) {}
 }
+
 
 
 function installAntiRoot() {
@@ -529,7 +524,12 @@ function installDlopenTrace() {
  *    - System.exit/Runtime.exit/Process.killProcess di-LOG dengan stacktrace
  *    - uncaught exception handler global utk lihat exception asli
  * ================================================================== */
+// Opt-in (default OFF): hook exception/exit bisa memicu CheckJNI abort
+// ("obj == null") di HP yang CheckJNI-nya aktif. Aktifkan via SIDIVA_TRACE=1.
+var TRACE_ON = false;
+try { TRACE_ON = (typeof process !== 'undefined' && process.env && process.env.SIDIVA_TRACE === '1'); } catch (e) {}
 function installKillTrace() {
+  if (!TRACE_ON) { log('kill', 'trace dimatikan (set SIDIVA_TRACE=1 utk diagnosa)'); return; }
   Java.perform(function () {
     // --- spoof debuggable (isDebuggable() bisa tak ada di beberapa API) ---
     safe(function () {
@@ -620,8 +620,8 @@ function tryHookSoR() {
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installConscrypt();          // platform TLS — aman dipanggil awal
-  installMapsSanitizer();      // sembunyikan frida/gum di /proc/self/maps
-  installKillTrace();          // debuggable-mask + trace System.exit/uncaught
+  installMapsSanitizer();      // blok ptrace anti-debug (scrub /proc di syscall hook)
+  installKillTrace();          // opt-in: trace System.exit/uncaught (SIDIVA_TRACE=1)
   installPackerTrace();
   installDlopenTrace();
   armWatchdogGate();
