@@ -367,48 +367,30 @@ try { HOLD_WATCHDOG = (typeof process !== 'undefined' && process.env &&
 var released = !HOLD_WATCHDOG;
 var heldThreads = [];
 
+// start-routine pengganti: langsung return (thread valid, tapi tak scan/abort)
+var watchdogNoop = null;
 function armWatchdogGate() {
   var pCreate = getExport('libc.so', 'pthread_create');
-  var pDetach = getExport('libc.so', 'pthread_detach');
+  try {
+    watchdogNoop = new NativeCallback(function () { return ptr(0); }, 'pointer', ['pointer']);
+  } catch (e) { return; }
 
   // pthread_create(pthread_t *thr, attr, start_routine, arg)
   Interceptor.attach(pCreate, {
     onEnter: function (a) {
-      this.thrPtr = a[0];
-      this.start  = a[2];
-      this.arg    = a[3];
-      try { this.lib = Process.findModuleByAddress(this.start); } catch (e) { this.lib = null; }
-      this.tg = !!(this.lib && this.lib.name && this.lib.name.indexOf('tamperguard') !== -1);
-      if (this.tg) log('race', 'watchdog pthread_create start=' + this.start + ' @' + (this.lib ? this.lib.name : '?'));
+      var start = a[2];
+      var lib = null; try { lib = Process.findModuleByAddress(start); } catch (e) {}
+      if (lib && lib.name && lib.name.indexOf('tamperguard') !== -1) {
+        // GANTI start_routine -> no-op. Thread tetap valid (bs di-detach),
+        // tapi body watchdog tak pernah jalan -> tak scan, tak abort.
+        log('race', 'watchdog pthread_create start=' + start + ' -> di-noop');
+        a[2] = watchdogNoop;
+        this.tg = true;
+      }
     },
-    onLeave: function (r) {
-      if (r.toInt32() !== 0 || !this.tg) return;
-      try {
-        var tid = this.thrPtr.readPointer();
-        var startAddr = this.start;
-        // detach supaya thread bisa jalan sendiri (startNativeWatchdog pakai detach)
-        try { new NativeFunction(pDetach, 'int', ['pointer'])(tid); } catch (e) {}
-        Interceptor.attach(startAddr, {
-          onEnter: function () { holdIfWatchdogThread(this); }
-        });
-        heldThreads.push(tid);
-        log('race', 'watchdog thread ditandai (' + tid + ')' + (released ? '' : ' — DITAHAN, ketik %resume'));
-      } catch (e) { log('race', 'gate err ' + e); }
-    }
+    onLeave: function () {}
   });
-  log('race', 'pthread_create gate armed (hold=' + HOLD_WATCHDOG + ')');
-}
-
-/* Simpler, robust hold: pasang di start_routine, busy-wait sampai released.
- * Dipakai kalau HOLD_WATCHDOG=true. */
-function holdIfWatchdogThread(ctx) {
-  if (released) return;
-  var lib = Process.findModuleByAddress(ctx.returnAddress);
-  if (lib && lib.name && lib.name.indexOf('tamperguard') !== -1) {
-    log('race', 'menahan start_routine watchdog...');
-    while (!released) { Thread.sleep(0.05); }
-    log('race', 'watchdog dilepas');
-  }
+  log('race', 'pthread_create gate armed (watchdog threads di-noop)');
 }
 
 function installDlopenTrace() {
