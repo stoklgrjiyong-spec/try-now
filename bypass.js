@@ -220,6 +220,97 @@ function pathIsRoot(p) {
   return false;
 }
 
+/* Sanitasi /proc/self/maps: deteksi VGuard/tamperguard membaca maps dan
+ * mencari baris berisi frida/gum/memfd/magisk/xposed. Kita catat fd yang
+ * dibuka utk maps/smaps, lalu scrub baris indikator saat read(). Offset-free.
+ */
+var MAPS_FDS = {};   // fd -> 'maps' | 'status'
+var MAPS_DONE = false;
+function procKind(p) {
+  if (!p) return null;
+  if (/\/proc\/(self|\d+)\/(maps|smaps)$/.test(p)) return 'maps';
+  if (/\/proc\/(self|\d+)\/(status|stat)$/.test(p) ||
+      /\/proc\/(self|\d+)\/task\/(\d+)\/(status|stat)$/.test(p)) return 'status';
+  return null;
+}
+function lineIsIndicator(line) {
+  var t = line.toLowerCase();
+  return (t.indexOf('frida') !== -1 || t.indexOf('gum') !== -1 ||
+          t.indexOf('memfd:frida') !== -1 || t.indexOf('magisk') !== -1 ||
+          t.indexOf('xposed') !== -1 || t.indexOf('linjector') !== -1);
+}
+function installMapsSanitizer() {
+  if (MAPS_DONE) return; MAPS_DONE = true;
+  try {
+    var pOpen = getExport('libc.so', 'open'), pOpenat = getExport('libc.so', 'openat');
+    Interceptor.attach(pOpen, {
+      onEnter: function (a) { try { this.p = a[0].readCString(); } catch (e) { this.p = null; } },
+      onLeave: function (r) { var k = procKind(this.p); if (k && r.toInt32() > 0) MAPS_FDS[r.toInt32()] = k; }
+    });
+    Interceptor.attach(pOpenat, {
+      onEnter: function (a) { try { this.p = a[1].readCString(); } catch (e) { this.p = null; } },
+      onLeave: function (r) { var k = procKind(this.p); if (k && r.toInt32() > 0) MAPS_FDS[r.toInt32()] = k; }
+    });
+    // scrub read(fd,...) saat fd = maps/status
+    ['read', 'pread64'].forEach(function (fn) {
+      var p; try { p = getExport('libc.so', fn); } catch (e) { return; }
+      Interceptor.attach(p, {
+        onLeave: function (r) {
+          var n = r.toInt32(); if (n <= 0) return;
+          var kind = MAPS_FDS[this.fd]; if (!kind) return;
+          try {
+            var buf = this.buf;
+            var bytes = buf.readByteArray(n);
+            if (!bytes) return;
+            var arr = new Uint8Array(bytes);
+            if (kind === 'status') {
+              // TracerPid:\t<num>  ->  TracerPid:\t0   (JAGA panjang dengan spasi)
+              var s = '';
+              for (var i2 = 0; i2 < arr.length; i2++) s += (arr[i2] === 0 ? '\n' : String.fromCharCode(arr[i2]));
+              var re = /(TracerPid:\s*)(\d+)/;
+              var m = re.exec(s);
+              if (m && m[2] !== '0') {
+                // ganti digit tracerid jadi '0' + spasi, posisi byte sama
+                var startIdx = m.index + m[1].length;
+                for (var d = 0; d < m[2].length; d++) arr[startIdx + d] = (d === 0 ? 0x30 : 0x20);
+                buf.writeByteArray(arr);
+              }
+            } else {
+              // maps/smaps: kosongkan (spasi) baris indikator, JAGA panjang
+              var lineStart = 0;
+              for (var j = 0; j <= arr.length; j++) {
+                if (j === arr.length || arr[j] === 0x0a) {
+                  var seg = '';
+                  for (var k = lineStart; k < j; k++) seg += String.fromCharCode(arr[k]);
+                  if (lineIsIndicator(seg)) for (var k2 = lineStart; k2 < j; k2++) arr[k2] = 0x20;
+                  lineStart = j + 1;
+                }
+              }
+              buf.writeByteArray(arr);
+            }
+          } catch (e) {}
+        },
+        onEnter: function (a) { this.fd = a[0].toInt32(); this.buf = a[1]; }
+      });
+    });
+    log('proc', 'maps/smaps/status sanitizer aktif (TracerPid=0)');
+  } catch (e) { log('proc', 'maps sanitizer gagal: ' + e); }
+  // ptrace(PTRACE_TRACEME) anti-debug -> pura-pura sukses
+  try {
+    var pPtrace = getExport('libc.so', 'ptrace');
+    Interceptor.attach(pPtrace, {
+      onEnter: function (a) {
+        if (a[0].toInt32() === 0) { // PTRACE_TRACEME
+          log('proc', 'ptrace(PTRACE_TRACEME) diblok');
+          this.blk = true;
+        }
+      },
+      onLeave: function (r) { if (this.blk) r.replace(ptr(0)); }
+    });
+  } catch (e) {}
+}
+
+
 function installAntiRoot() {
   function hideOnOpen(name, pathIdx, retType) {
     Interceptor.attach(getExport('libc.so', name), {
@@ -529,6 +620,7 @@ function tryHookSoR() {
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installConscrypt();          // platform TLS — aman dipanggil awal
+  installMapsSanitizer();      // sembunyikan frida/gum di /proc/self/maps
   installKillTrace();          // debuggable-mask + trace System.exit/uncaught
   installPackerTrace();
   installDlopenTrace();
