@@ -7,8 +7,16 @@
  *   - V-Key VOS             : libvosWrapperEx.so (code virtualization)
  *   - SSL/cert pinning      : TrustManager + OkHttp CertificatePinner + native getSSLKey
  *
- * Cara pakai (Frida spawn, USB):
+ * Cara pakai:
+ *   # frida-server rename + port acak (lihat README), lalu:
+ *   adb forward tcp:13337 tcp:13337
+ *   frida -H 127.0.0.1:13337 -f com.toko.xl -l bypass.js --no-pause
+ *   # HP/emulator via USB biasa:
  *   frida -U -f com.toko.xl -l bypass.js --no-pause
+ *
+ * Env opsional (race watchdog):
+ *   SIDIVA_HOLD=1   -> thread watchdog ditahan (busy-wait) sampai kamu %resume,
+ *                      berguna kalau watchdog menang balapan sebelum hook terpasang.
  *
  * Catatan: kelas com.base.app.* / com.vkey.* baru ada SETELAH llvai() men-decrypt
  * payload (attachBaseContext). Karena itu hook Java di-defer/di-poll.
@@ -272,12 +280,87 @@ function installPackerTrace() {
 }
 
 /* ==================================================================
+ * 6) WATCHDOG RACE — libtamperguard.so startNativeWatchdog memakai
+ *    pthread_create + pthread_detach, lalu loop scan. Kita tandai
+ *    semua thread baru, dan (opsional) TAHAN thread yang berasal dari
+ *    modul tamperguard sampai user %resume. Juga trace dlopen agar
+ *    timing load lib diketahui (hook native dipasang tepat saat lib load).
+ * ================================================================== */
+var HOLD_WATCHDOG = false;
+try { HOLD_WATCHDOG = (typeof process !== 'undefined' && process.env &&
+                      process.env.SIDIVA_HOLD === '1'); } catch (e) {}
+var released = !HOLD_WATCHDOG;
+var heldThreads = [];
+
+function armWatchdogGate() {
+  var libc = Process.getModuleByName('libc.so');
+  var pCreate = libc.getExportByName('pthread_create');
+  var pDetach = libc.getExportByName('pthread_detach');
+
+  // pthread_create(pthread_t *thr, attr, start_routine, arg)
+  Interceptor.attach(pCreate, {
+    onEnter: function (a) {
+      this.thrPtr = a[0];
+      this.start  = a[2];
+      this.arg    = a[3];
+      try { this.lib = Process.findModuleByAddress(this.start); } catch (e) { this.lib = null; }
+      this.tg = !!(this.lib && this.lib.name && this.lib.name.indexOf('tamperguard') !== -1);
+      if (this.tg) log('race', 'watchdog pthread_create start=' + this.start + ' @' + (this.lib ? this.lib.name : '?'));
+    },
+    onLeave: function (r) {
+      if (r.toInt32() !== 0 || !this.tg) return;
+      try {
+        var tid = this.thrPtr.readPointer();
+        var startAddr = this.start;
+        // detach supaya thread bisa jalan sendiri (startNativeWatchdog pakai detach)
+        try { new NativeFunction(pDetach, 'int', ['pointer'])(tid); } catch (e) {}
+        Interceptor.attach(startAddr, {
+          onEnter: function () { holdIfWatchdogThread(this); }
+        });
+        heldThreads.push(tid);
+        log('race', 'watchdog thread ditandai (' + tid + ')' + (released ? '' : ' — DITAHAN, ketik %resume'));
+      } catch (e) { log('race', 'gate err ' + e); }
+    }
+  });
+  log('race', 'pthread_create gate armed (hold=' + HOLD_WATCHDOG + ')');
+}
+
+/* Simpler, robust hold: pasang di start_routine, busy-wait sampai released.
+ * Dipakai kalau HOLD_WATCHDOG=true. */
+function holdIfWatchdogThread(ctx) {
+  if (released) return;
+  var lib = Process.findModuleByAddress(ctx.returnAddress);
+  if (lib && lib.name && lib.name.indexOf('tamperguard') !== -1) {
+    log('race', 'menahan start_routine watchdog...');
+    while (!released) { Thread.sleep(0.05); }
+    log('race', 'watchdog dilepas');
+  }
+}
+
+function installDlopenTrace() {
+  ['dlopen', 'android_dlopen_ext'].forEach(function (fn) {
+    var p; try { p = Module.getExportByName(null, fn); } catch (e) { return; }
+    Interceptor.attach(p, {
+      onEnter: function (a) { try { this.p = a[0].readCString(); } catch (e) { this.p = null; } },
+      onLeave: function (r) {
+        if (this.p && /tamperguard|libchecks|vosWrapper|nativelib|native-lib/.test(this.p))
+          log('dlopen', fn + '("' + this.p + '") -> ' + r);
+      }
+    });
+  });
+}
+
+global.__resume = function () { released = true; log('race', 'resume: watchdog gate TERBUKA'); };
+
+/* ==================================================================
  * boot
  * ================================================================== */
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installJavaSsl();
   installPackerTrace();
+  installDlopenTrace();
+  armWatchdogGate();
   // lib yang mungkin sudah dimuat saat shell di-load:
   installAntiFrida();
   installAntiRoot();
@@ -303,3 +386,8 @@ setImmediate(function () {
   if (Java.available) { Java.perform(boot); }
   else { Java.perform(function () {}); boot(); }
 });
+
+rpc.exports = {
+  release: function () { released = true; return 'released'; },
+  held: function () { return heldThreads.length; }
+};
