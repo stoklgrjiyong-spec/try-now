@@ -142,6 +142,30 @@ function installAntiFrida() {
  */
 var TAMPER_DONE = false;
 
+// Frida mendeteksi dirinya lewat dlsym(frida_agent_main / gum_init_embedded /
+// frida_...). Balikan NULL untuk nama-nama itu (offset-free, tahan rebuild).
+var DLSYM_HOOKED = false;
+function hookDlsym() {
+  if (DLSYM_HOOKED) return;
+  var p; try { p = getExport('libc.so', 'dlsym'); } catch (e) { return; }
+  var BAD = ['frida_agent_main', 'gum_init_embedded', 'gum_js_core_is_available',
+             'frida_gadget', 'frida_agent'];
+  Interceptor.attach(p, {
+    onEnter: function (a) { try { this.name = a[1].readCString(); } catch (e) { this.name = null; } },
+    onLeave: function (r) {
+      if (!this.name) return;
+      for (var i = 0; i < BAD.length; i++) {
+        if (this.name.indexOf(BAD[i]) !== -1) {
+          log('dlsym', 'hide dlsym("' + this.name + '") -> NULL');
+          r.replace(ptr(0)); return;
+        }
+      }
+    }
+  });
+  DLSYM_HOOKED = true;
+  log('dlsym', 'dlsym-guard aktif (sembunyikan symbol frida/gum)');
+}
+
 // Blok syscall connect() ke 127.0.0.1:27042 (port Frida) -> deteksi gagal.
 var CONNECT_HOOKED = false;
 function hookConnectProbe() {
@@ -174,18 +198,13 @@ function neutralizeTamperJNI() {
   if (TAMPER_DONE) return;
   var mod = Process.findModuleByName(LIB.tamper);
   if (!mod) return;
-  var abi = Process.arch; // 'x64' | 'arm64' | 'ia32' | 'arm'
-  // ---- portabel: blok syscall connect() ke port 27042 / (inet 0x7F000001)
+  // Offset fungsi deteksi TIDAK dipakai: nama lib & layout berubah tiap build
+  // (mis. libyfokegjkzo -> libmsqpqxiakc), hardcode offset = SIGSEGV.
+  // Deteksi pakai libc syscall@plt untuk socket/connect/close ke 127.0.0.1:27042,
+  // lalu crash-injector inline. Cukup gagalkan connect -> injector tak jalan.
   hookConnectProbe();
-  // ---- presisi (x86_64): no-op fungsi deteksi @0x17a0
-  if (abi === 'x64') {
-    try {
-      Interceptor.replace(mod.base.add(0x17a0), new NativeCallback(function () { return 0; }, 'int', []));
-      log('frida', '[' + LIB.tamper + '] deteksi @0x17a0 di-nop + connect-guard');
-    } catch (e) { log('frida', 'nop 0x17a0 gagal: ' + e); }
-  } else {
-    log('frida', '[' + LIB.tamper + '] ABI ' + abi + ' — pakai connect-guard (syscall)');
-  }
+  hookDlsym();
+  log('frida', '[' + LIB.tamper + '] connect-guard + dlsym-guard aktif (offset-free)');
   TAMPER_DONE = true;
 }
 
