@@ -129,26 +129,64 @@ function installAntiFrida() {
   log('frida', 'anti-frida: libc strstr/memmem/prctl hooked' + (m ? ' (tamperguard sudah termuat)' : ''));
 }
 
-/* NEUTRALISASI libtamperguard: crash injector-nya pakai raw syscall
- * (tgkill/kill/exit_group + ud2), tak bisa dicegat via libc. Deteksi ada di
- * JNI_OnLoad. Trik: saat android_dlopen_ext mengembalikan libtamperguard,
- * timpa entry JNI_OnLoad agar langsung return JNI_VERSION_1_6 (0x10006)
- * -> tak ada deteksi, tak ada watchdog, tak ada abort.
+/* libtamperguard: JANGAN skip JNI_OnLoad — ia mendaftarkan native
+ * NativeForceCrash.startNativeWatchdog() via RegisterNatives. Skip ->
+ * UnsatisfiedLinkError -> app mati.
+ *
+ * Disasm x86_64: JNI_OnLoad(@0x1110) memanggil fungsi deteksi @0x17a0
+ * (socket AF_INET + connect 127.0.0.1:27042 = port Frida, lalu crash bila
+ * tersambung), baru RegisterNatives (independen). Maka: no-op-kan fungsi
+ * deteksi -> natives tetap terdaftar, tak ada crash.
+ * Arm64 offset beda; di sana fallback ke hook syscall(connect) — matikan
+ * koneksi ke 27042 supaya deteksi menganggap "tidak ada Frida".
  */
 var TAMPER_DONE = false;
+
+// Blok syscall connect() ke 127.0.0.1:27042 (port Frida) -> deteksi gagal.
+var CONNECT_HOOKED = false;
+function hookConnectProbe() {
+  if (CONNECT_HOOKED) return;
+  var p; try { p = getExport('libc.so', 'syscall'); } catch (e) { return; }
+  var SYS_connect = { x64: 42, arm64: 203, ia32: 362, arm: 283 };
+  Interceptor.attach(p, {
+    onEnter: function (a) {
+      this.nr = a[0].toInt32();
+      this.isConn = false;
+      if (this.nr === SYS_connect[Process.arch] || this.nr === 42 || this.nr === 203) {
+        try {
+          var sa = a[1]; // struct sockaddr*
+          if (sa && sa.readU16() === 2) { // AF_INET
+            var port = (sa.add(2).readU8() << 8) | sa.add(3).readU8();
+            if (port === 27042) { this.isConn = true; log('syscall', 'connect ke 127.0.0.1:27042 dicegat'); }
+          }
+        } catch (e) {}
+      }
+    },
+    onLeave: function (r) {
+      if (this.isConn) r.replace(ptr(-111)); // -ECONNREFUSED
+    }
+  });
+  CONNECT_HOOKED = true;
+  log('syscall', 'connect-guard (@27042) aktif');
+}
+
 function neutralizeTamperJNI() {
   if (TAMPER_DONE) return;
   var mod = Process.findModuleByName(LIB.tamper);
   if (!mod) return;
-  var jni; try { jni = mod.findExportByName('JNI_OnLoad'); } catch (e) { jni = null; }
-  if (!jni) return;
-  try {
-    Interceptor.replace(jni, new NativeCallback(function () {
-      log('frida', '[' + LIB.tamper + '] JNI_OnLoad dinetralkan -> 0x10006 (watchdog OFF)');
-      return 0x10006; // JNI_VERSION_1_6
-    }, 'int', ['pointer', 'pointer']));
-    TAMPER_DONE = true;
-  } catch (e) { log('frida', 'gagal netralkan JNI_OnLoad: ' + e); }
+  var abi = Process.arch; // 'x64' | 'arm64' | 'ia32' | 'arm'
+  // ---- portabel: blok syscall connect() ke port 27042 / (inet 0x7F000001)
+  hookConnectProbe();
+  // ---- presisi (x86_64): no-op fungsi deteksi @0x17a0
+  if (abi === 'x64') {
+    try {
+      Interceptor.replace(mod.base.add(0x17a0), new NativeCallback(function () { return 0; }, 'int', []));
+      log('frida', '[' + LIB.tamper + '] deteksi @0x17a0 di-nop + connect-guard');
+    } catch (e) { log('frida', 'nop 0x17a0 gagal: ' + e); }
+  } else {
+    log('frida', '[' + LIB.tamper + '] ABI ' + abi + ' — pakai connect-guard (syscall)');
+  }
+  TAMPER_DONE = true;
 }
 
 /* ==================================================================
