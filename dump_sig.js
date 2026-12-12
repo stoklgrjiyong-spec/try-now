@@ -13,6 +13,13 @@ function hex(jb, max) {
     return out + (n > lim ? '…(' + n + 'B)' : '');
   } catch (e) { return '?'; }
 }
+function hexAll(jb) {
+  try {
+    var out = '';
+    for (var i = 0; i < jb.length; i++) { var x = jb[i] & 0xff; out += (x < 16 ? '0' : '') + x.toString(16); }
+    return out;
+  } catch (e) { return '?'; }
+}
 function txt(jb, max) {
   try {
     var n = jb.length, lim = Math.min(n, max || 60), s = '';
@@ -55,8 +62,20 @@ Java.perform(function () {
     C2.doFinal.overload('[B').implementation = function (a) {
       var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
       var out = this.doFinal(a);
-      lp('CIPHER', alg + ' in=' + hex(a, 40) + ' out=' + txt(out, 80));
+      var extra = '';
+      // 88B = sign-blob AES (hex HMAC + 24B ekor). Dump penuh supaya ekornya ketahuan.
+      if (a.length === 88) extra = ' FULL=' + hexAll(a);
+      lp('CIPHER', alg + ' in=' + hex(a, 40) + ' out=' + txt(out, 80) + extra);
       return out;
+    };
+  } catch (e) {}
+
+  // DER public key utuh (trace lama kepotong, butuh 294B)
+  try {
+    var X = Java.use('java.security.spec.X509EncodedKeySpec');
+    X.$init.overload('[B').implementation = function (k) {
+      try { lp('PUBKEY', 'X509EncodedKeySpec len=' + k.length + ' DER=' + hexAll(k)); } catch (e) {}
+      return this.$init(k);
     };
   } catch (e) {}
 
