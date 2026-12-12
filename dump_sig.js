@@ -159,11 +159,31 @@ Java.perform(function () {
         };
       } catch (e) {}
     });
+    M.update.overloads.forEach(function (ov) {
+      try {
+        ov.implementation = function () {
+          var a = Array.prototype.slice.call(arguments);
+          var r = ov.apply(this, a);
+          try {
+            var info = '';
+            if (a[0] && a[0].length !== undefined) {
+              var off = (a.length >= 3) ? a[1] : 0, len = (a.length >= 3) ? a[2] : a[0].length;
+              info = 'bytes=' + len + ' txt=' + txt(a[0], 120) + ' hex=' + hex(a[0], 32);
+            }
+            lp('UPDATE', 'alg=' + this.getAlgorithm() + ' tid=' + tid() + ' nargs=' + a.length + ' ' + info);
+          } catch (e) {}
+          return r;
+        };
+      } catch (e) {}
+    });
     M.doFinal.overload('[B').implementation = function (a) {
+      var pre = '';
+      try { pre = txt(a, 160) + '\n  pre hex=' + hex(a, 48); } catch (e) {}
       var out = this.doFinal(a);
       try {
         var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
-        lp('MAC', alg + '\n  tid=' + tid() + '\n  msg txt=' + txt(a, 160) + '\n  msg hex=' + hex(a, 48) + '\n  sig=' + hex(out, 48));
+        lp('MAC', alg + '\n  tid=' + tid() + '\n  msg txt=' + pre +
+           '\n  post txt=' + txt(a, 80) + '\n  sig=' + hexAll(out));
       } catch (e) {}
       return out;
     };
