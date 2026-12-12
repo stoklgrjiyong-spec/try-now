@@ -95,14 +95,28 @@ Java.perform(function () {
     };
   } catch (e) {}
 
-  // Mac.init(key) + Mac.doFinal(msg) -> x-signature
+  // Mac.init + Mac.doFinal -> x-signature
+  // SEMUA overload init di-hook: sebagian request (claim-tagging, pin) pakai
+  // init(Key, AlgorithmParameterSpec) yang sebelumnya tidak ter-log.
   try {
     var M = Java.use('javax.crypto.Mac');
-    M.init.overload('java.security.Key').implementation = function (k) {
-      var r = this.init(k);
-      try { lp('MACKEY', 'alg=' + this.getAlgorithm() + ' key=' + hex(k.getEncoded(), 64)); } catch (e) {}
-      return r;
-    };
+    M.init.overloads.forEach(function (ov) {
+      try {
+        ov.implementation = function () {
+          var a = Array.prototype.slice.call(arguments);
+          var r = ov.apply(this, a);
+          try {
+            var k = a[0], s = 'alg=' + this.getAlgorithm() + ' nargs=' + a.length;
+            if (k && k.getEncoded) {
+              var enc = k.getEncoded();
+              s += ' key=' + (enc ? hexAll(enc) : 'null');
+            }
+            lp('MACKEY', s);
+          } catch (e) {}
+          return r;
+        };
+      } catch (e) {}
+    });
     M.doFinal.overload('[B').implementation = function (a) {
       var out = this.doFinal(a);
       try {

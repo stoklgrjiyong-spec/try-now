@@ -24,14 +24,10 @@ Alur yang direkonstruksi dari trace:
     - Java/Android "OAEPWithSHA-256AndMGF1Padding" memakai MGF1-SHA1. Wajib SHA1,
       kalau MGF1-SHA256 server menolak.
     - Dua baris [CIPHER-INIT] di trace = artefak hook (init di-log dua kali).
-    - Bagian yang diinferensi: suffix 24B pada blob AES sign-request. Hex HMAC = 64B,
-      input cipher tercatat 88B -> suffix ":<ts>" (1+23). Kalau dump penuh menunjukkan
-      isi lain, hanya baris SIG_BLOB_FMT yang perlu diganti.
+    - Blob AES sign-request = hex HMAC + "|" + ts (88B) — dikonfirmasi dari dump FULL=.
+    - DER public key 294B sudah terisi (dari hook X509EncodedKeySpec).
 
 Butuh: pip install cryptography requests
-Kunci public DER 294B: set XSIGN_PUB_DER_HEX (588 hex) atau XSIGN_PUB_PEM (path .der/.pem),
-atau isi PUB_DER_HEX di bawah. Trace Frida memotong key ini, jadi ambil penuh via
-hook X509EncodedKeySpec.getEncoded().
 
 Pakai:
   python xsign_rebuilt.py              # self-test (offline, vektor dari trace)
@@ -55,12 +51,14 @@ TZ = ZoneInfo(os.environ.get("XSIGN_TZ", "Asia/Jakarta"))
 MARKER = b"\x1d\x1e\x1f"                                    # ekor konstan tiap kunci AES
 PIN_KEY = "EB3BBFC3B185CCB7DBD29B2B82AE4".encode() + MARKER  # kunci PIN, tetap per user/device
 
-SIG_BLOB_FMT = "{h}:{ts}"   # inferensi dari input cipher 88B (hex HMAC 64B + ":" + 23B ts)
+SIG_BLOB_FMT = "{h}|{ts}"   # hex HMAC + '|' + ts (dikonfirmasi dari dump FULL= 88B)
 
 PUB_DER_HEX = (
-    "30820122300d06092a864886f70d01010105000382010f003082010a0282010100"
-    "c41eb23b6efc20d5c20aadde8eba34a3dcd37e802a7aba7d3085fd11b2e6cd"
-    # lengkapi sisa 294B DER (588 hex) dari hook getEncoded(), atau pakai env var di atas
+    "30820122300d06092a864886f70d01010105000382010f003082010a0282010100c41eb23b6efc20d5c20aadde8eba34a3dcd37e802a7aba7d3085fd11b2e6cd"
+    "01eefb7f3a55aa84cc9220ddcc0ed56a4887ed785641ba09ac5ea6a8bb33e602cacb97ed89599ec4a7b76cce1057654bf2c28eda220e4b89b7a67e8b9f917"
+    "62e3f5dff946280420ef8e54b389d8c11ef3c99c49a37f8fa23419e4fbf8db29585dfbc90e0e2ca823e8eec7ec3aef30a700ea8d9eda213dcdc82a29089cf"
+    "dfdb75515465ba835aef86f3a0bf1545c3c9094457bb9effaa757dfc1d89f76f38880813cc12bd4b45175394d4d4ade4960ebb19ebd3360a08c831f811b8a8"
+    "2dac86a233886c1b3a50bc93fe494aa004388e176a484dfe5920d3e79a2c6d8452a1056a8f0203010001"
 )
 
 
@@ -152,6 +150,12 @@ UUID_CAPTURE = "05ad464b-3179-42c4-80db-24de4c6ef4a1"
 HASH_EMPTY = hashlib.sha256(b"{}").hexdigest()
 MAC_D085 = "d085217d605915a9c085c1c59d04239efcec19642d05c98e64467fadba67a401"
 
+# dump FULL= 88B dari trace claim-tagging (2026-12-12T18:33:26.465)
+CLAIM_FULL = (
+    "6233646262656232353230383363326233623136363261323936303030356365636265383937326662653063"
+    "61663662633765363439616430373566656236637c323032362d31322d31325431383a33333a32362e343635"
+)
+
 # pasangan (msg, sig) yang identifier key-nya tunggal di trace (tidak terinterleave)
 SELFTEST_VECTORS = [
     (f"GET:/v1/common/prefix/6281935941831:{UUID_CAPTURE}:{HASH_EMPTY}:"
@@ -175,17 +179,25 @@ def self_test() -> None:
         h = hmac.new(MAC_D085.encode(), msg.encode(), hashlib.sha256).hexdigest()
         assert h == want, f"HMAC mismatch: {h} != {want}"
 
-    blob = SIG_BLOB_FMT.format(h="0" * 64, ts="2026-12-12T17:35:41.179").encode()
+    # blob format (hex HMAC + '|' + ts) dicocokkan dgn dump FULL= penuh dari trace
+    claim_h = "b3dbbeb252083c2b3b1662a2960005cecbe8972fbe0caf6bc7e649ad075feb6c"
+    claim_ts = "2026-12-12T18:33:26.465"
+    assert bytes.fromhex(CLAIM_FULL).decode() == SIG_BLOB_FMT.format(h=claim_h, ts=claim_ts)
+
+    blob = SIG_BLOB_FMT.format(h=claim_h, ts=claim_ts).encode()
     assert len(blob) == 88, len(blob)
     sig_ct = aes_ecb_enc(blob, KEYS_CAPTURE["sig_key"])
     assert len(sig_ct) == 96 and len(b64(sig_ct)) == 128
-    ts_ct = aes_ecb_enc(b"2026-12-12T17:35:41.179", KEYS_CAPTURE["ts_key"])
+    ts_ct = aes_ecb_enc(claim_ts.encode(), KEYS_CAPTURE["ts_key"])
     assert len(ts_ct) == 32 and len(b64(ts_ct)) == 44
 
     # PIN: trace in=32323232 ("2222"), key=EB3BBF...+1d1e1f -> b64 di payload & path
     assert encrypt_pin("2222") == "XrHT9pmy9B8WtUGmuvVBNw=="
-    print("[ok] HMAC == trace (x2); PIN == trace; "
-          "panjang blob/ct/RSA-input == 88/96/128 & 32/44")
+
+    # DER public key utuh (294B) harus bisa di-load
+    load_pubkey()
+    print("[ok] HMAC == trace (x2); blob(fmt|) == trace FULL; PIN == trace; DER ok; "
+          "panjang 88/96/128 & 32/44")
 
 
 # ---------------------------------------------------------------- demo
