@@ -1,8 +1,17 @@
 /*
- * dump_sig.js (v2, ringan) — ambil AES key/IV (body) + HMAC key/message (x-signature)
- * + header OkHttp, TANPA bikin app hang (log dipotong).
- *   frida -U -p <pid> -l bypass.js -l dump_sig.js
- * Lalu picu login / stock / tagging.
+ * dump_sig.js (v3, hardened) — ambil AES key/IV (body) + HMAC key/message (x-signature)
+ * + header OkHttp + DER public key + plaintext sign 88B, TANPA bikin app crash/beku.
+ *
+ * Prinsip anti-crash:
+ *  - SEMUA callback hook dibungkus try/catch; exception logging tidak pernah
+ *    merambat ke thread Java app.
+ *  - Panggilan method asli (this.doFinal / this.$init) dijalankan seperti biasa;
+ *    hanya bagian logging yang dibungkus.
+ *  - Logging berat cuma di kondisi sempit: FULL hex hanya saat input 88B,
+ *    DER hanya di X509EncodedKeySpec (sekali saat startup).
+ *  - console.log dibungkus try/catch (kalau frida-cli mati, app tetap jalan).
+ *
+ *   frida -U -f com.toko.xl -l bypass.js -l dump_sig.js 2>&1 | tee cap.txt
  */
 'use strict';
 
@@ -15,6 +24,7 @@ function hex(jb, max) {
 }
 function hexAll(jb) {
   try {
+    if (!jb) return '?';
     var out = '';
     for (var i = 0; i < jb.length; i++) { var x = jb[i] & 0xff; out += (x < 16 ? '0' : '') + x.toString(16); }
     return out;
@@ -27,55 +37,61 @@ function txt(jb, max) {
     return s + (n > lim ? '…' : '');
   } catch (e) { return '?'; }
 }
-function lp(t, m) { console.log('[' + t + '] ' + m); }
+function lp(t, m) { try { console.log('[' + t + '] ' + m); } catch (e) {} }
 function opmode(m) { return m === 1 ? 'ENCRYPT' : m === 2 ? 'DECRYPT' : m; }
 
 Java.perform(function () {
-  // AES key material
+  // AES key material (32B key -> hex penuh; 64B ke atas dipotong oleh hex())
   try {
     var SKS = Java.use('javax.crypto.spec.SecretKeySpec');
     SKS.$init.overload('[B', 'java.lang.String').implementation = function (k, alg) {
-      lp('KEY', 'SecretKeySpec alg=' + alg + ' key=' + hex(k, 64));
-      return this.$init(k, alg);
+      var r = this.$init(k, alg);
+      try { lp('KEY', 'SecretKeySpec alg=' + alg + ' key=' + hex(k, 64)); } catch (e) {}
+      return r;
     };
   } catch (e) {}
 
-  // Cipher.init -> mode + key + IV (INI yang bikin bisa reproduksi AES-CBC)
+  // Cipher.init -> mode + key + IV
   try {
     var C = Java.use('javax.crypto.Cipher');
     var hookInit = function (ov) {
       ov.implementation = function () {
         var a = Array.prototype.slice.call(arguments);
-        var s = 'mode=' + opmode(a[0]) + ' alg=' + this.getAlgorithm();
-        try { if (a[1] && a[1].getEncoded) s += ' key=' + hex(a[1].getEncoded(), 64); } catch (e) {}
-        try { if (a[2] && a[2].$className.indexOf('IvParameterSpec') >= 0) s += ' IV=' + hex(a[2].getIV(), 64); } catch (e) {}
-        lp('CIPHER-INIT', s);
-        return ov.apply(this, a);
+        var r = ov.apply(this, a);          // jalankan asli dulu
+        try {
+          var s = 'mode=' + opmode(a[0]) + ' alg=' + this.getAlgorithm();
+          try { if (a[1] && a[1].getEncoded) s += ' key=' + hex(a[1].getEncoded(), 64); } catch (e) {}
+          try { if (a[2] && a[2].$className && a[2].$className.indexOf('IvParameterSpec') >= 0) s += ' IV=' + hex(a[2].getIV(), 64); } catch (e) {}
+          lp('CIPHER-INIT', s);
+        } catch (e) {}
+        return r;
       };
     };
     C.init.overloads.forEach(function (ov) { try { hookInit(ov); } catch (e) {} });
   } catch (e) {}
 
-  // Cipher.doFinal -> data terenkripsi/terdekripsi (dipotong)
+  // Cipher.doFinal -> data terenkripsi/terdekripsi (dipotong) + FULL hanya utk 88B
   try {
     var C2 = Java.use('javax.crypto.Cipher');
     C2.doFinal.overload('[B').implementation = function (a) {
-      var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
-      var out = this.doFinal(a);
-      var extra = '';
-      // 88B = sign-blob AES (hex HMAC + 24B ekor). Dump penuh supaya ekornya ketahuan.
-      if (a.length === 88) extra = ' FULL=' + hexAll(a);
-      lp('CIPHER', alg + ' in=' + hex(a, 40) + ' out=' + txt(out, 80) + extra);
+      var out = this.doFinal(a);            // jalankan asli; error asli tetap naik seperti biasa
+      try {
+        var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
+        var extra = '';
+        if (a && a.length === 88) extra = ' FULL=' + hexAll(a);
+        lp('CIPHER', alg + ' in=' + hex(a, 40) + ' out=' + txt(out, 80) + extra);
+      } catch (e) {}
       return out;
     };
   } catch (e) {}
 
-  // DER public key utuh (trace lama kepotong, butuh 294B)
+  // DER public key utuh (trace lama kepotong; butuh 294B) — sekali saat startup
   try {
     var X = Java.use('java.security.spec.X509EncodedKeySpec');
     X.$init.overload('[B').implementation = function (k) {
-      try { lp('PUBKEY', 'X509EncodedKeySpec len=' + k.length + ' DER=' + hexAll(k)); } catch (e) {}
-      return this.$init(k);
+      var r = this.$init(k);
+      try { if (k) lp('PUBKEY', 'X509EncodedKeySpec len=' + k.length + ' DER=' + hexAll(k)); } catch (e) {}
+      return r;
     };
   } catch (e) {}
 
@@ -83,13 +99,16 @@ Java.perform(function () {
   try {
     var M = Java.use('javax.crypto.Mac');
     M.init.overload('java.security.Key').implementation = function (k) {
+      var r = this.init(k);
       try { lp('MACKEY', 'alg=' + this.getAlgorithm() + ' key=' + hex(k.getEncoded(), 64)); } catch (e) {}
-      return this.init(k);
+      return r;
     };
     M.doFinal.overload('[B').implementation = function (a) {
-      var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
       var out = this.doFinal(a);
-      lp('MAC', alg + '\n  msg txt=' + txt(a, 160) + '\n  msg hex=' + hex(a, 48) + '\n  sig=' + hex(out, 48));
+      try {
+        var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
+        lp('MAC', alg + '\n  msg txt=' + txt(a, 160) + '\n  msg hex=' + hex(a, 48) + '\n  sig=' + hex(out, 48));
+      } catch (e) {}
       return out;
     };
   } catch (e) {}
@@ -100,12 +119,13 @@ Java.perform(function () {
     ['addHeader', 'header'].forEach(function (mn) {
       try {
         RB[mn].overload('java.lang.String', 'java.lang.String').implementation = function (k, v) {
-          lp('HDR', k + ': ' + (('' + v).length > 120 ? ('' + v).slice(0, 120) + '…' : v));
-          return this[mn](k, v);
+          var r = this[mn](k, v);
+          try { lp('HDR', k + ': ' + (('' + v).length > 120 ? ('' + v).slice(0, 120) + '…' : v)); } catch (e) {}
+          return r;
         };
       } catch (e) {}
     });
   } catch (e) {}
 
-  lp('DUMP', 'dump_sig v2 aktif (log dipotong). Picu tagging sekarang.');
+  lp('DUMP', 'dump_sig v3 (hardened) aktif. Picu login + 1 tagging yang SUKSES.');
 });
