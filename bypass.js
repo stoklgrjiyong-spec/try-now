@@ -426,47 +426,6 @@ function installAntiTamper() {
  *    - hook native getSSLKey/getSSLKey2 (di libnative-lib / VOS) untuk LOG key
  * ================================================================== */
 // Dipanggil AWAL: hanya platform Conscrypt (selalu ada, tak butuh payload).
-// Tangkap stacktrace saat app log "PIN ERROR"/"PROB" -> temukan method pin-check.
-function hookPinLog() {
-  Java.perform(function () {
-    try {
-      var L = Java.use('android.util.Log');
-      // signature Android: println_native(int bufID, int priority, String tag, String msg)
-      var ov = L.println_native.overload('int', 'int', 'java.lang.String', 'java.lang.String');
-      ov.implementation = function (buf, prio, tag, msg) {
-        try {
-          var t = '' + tag, m = '' + msg;
-          if (/PROB|PIN/i.test(t) || /PIN|pin/i.test(m)) {
-            var st = L.getStackTraceString(Java.use('java.lang.Throwable').$new()).split('\n').slice(0, 22).join('\n');
-            log('PINLOG', t + ' | ' + m + '\n' + st);
-          }
-        } catch (e) {}
-        return ov.call(this, buf, prio, tag, msg);
-      };
-      log('PINLOG', 'Log.println_native(int,int,String,String) hooked');
-    } catch (e) { log('PINLOG', 'hook err ' + e); }
-  });
-}
-
-// Cetak Throwable asli yang sampai ke onError RxJava (lokasi pin gagal).
-function hookRxOnError() {
-  Java.perform(function () {
-    ['Xe.g', 'Xe.b', 'D9.d'].forEach(function (cls) {
-      try {
-        var C = Java.use(cls);
-        C.onError.overload('java.lang.Throwable').implementation = function (t) {
-          try {
-            var st = Java.use('android.util.Log').getStackTraceString(t).split('\n').slice(0, 28).join('\n');
-            log('ONERR', cls + '.onError: ' + t + '\n' + st);
-          } catch (e) {}
-          return this.onError(t);
-        };
-        log('ONERR', 'hooked ' + cls + '.onError');
-      } catch (e) { log('ONERR', 'skip ' + cls + ': ' + e); }
-    });
-  });
-}
-
 function installConscrypt() {
   Java.perform(function () {
     safe(function () {
@@ -477,12 +436,12 @@ function installConscrypt() {
       });
       log('ssl', 'conscrypt TrustManagerImpl -> accept-all');
     }, 'ssl.conscrypt');
-    safe(function () {
+    try {
+      // kelas ini tak ada di sebagian Android -> diamkan kalau gagal
       var H = Java.use('com.android.org.conscrypt.OkHostnameVerifier');
-      // signature verify() beda-beda per Android; hook SEMUA overload -> true
       H.verify.overloads.forEach(function (o) { o.implementation = function () { return true; }; });
       log('ssl', 'conscrypt hostname -> true (' + H.verify.overloads.length + ' overload)');
-    }, 'ssl.hostname');
+    } catch (e) {}
   });
 }
 
@@ -614,100 +573,6 @@ function installDlopenTrace() {
 
 // resume watchdog lewat rpc.exports.release() / %resume (tak perlu global).
 
-/* ==================================================================
- * 7) ANTI-KILL / DIAGNOSA: debuggable-mask + trace semua jalur "bunuh diri"
- *    - ApplicationInfo.FLAG_DEBUGGABLE di-mask (VGuard sering cek ini)
- *    - System.exit/Runtime.exit/Process.killProcess di-LOG dengan stacktrace
- *    - uncaught exception handler global utk lihat exception asli
- * ================================================================== */
-// Opt-in (default OFF): hook exception/exit bisa memicu CheckJNI abort
-// ("obj == null") di HP yang CheckJNI-nya aktif. Aktifkan via SIDIVA_TRACE=1.
-var TRACE_ON = false;
-try { TRACE_ON = (typeof process !== 'undefined' && process.env && process.env.SIDIVA_TRACE === '1'); } catch (e) {}
-function installKillTrace() {
-  if (!TRACE_ON) { log('kill', 'trace dimatikan (set SIDIVA_TRACE=1 utk diagnosa)'); return; }
-  Java.perform(function () {
-    // --- spoof debuggable (isDebuggable() bisa tak ada di beberapa API) ---
-    safe(function () {
-      var AI = Java.use('android.content.pm.ApplicationInfo');
-      var m = AI.isDebuggable.overloads[0];
-      m.implementation = function () { return false; };
-      log('kill', 'ApplicationInfo.isDebuggable -> false');
-    }, 'kill.debuggable');
-
-    // --- trace System.exit / Runtime.exit / killProcess ---
-    function traceExit(cls, meth, sigs) {
-      safe(function () {
-        var C = Java.use(cls);
-        sigs.forEach(function (sig) {
-          try {
-            C[meth].overload.apply(C[meth], sig).implementation = function () {
-              var st = Java.use('android.util.Log').getStackTraceString(Java.use('java.lang.Throwable').$new());
-              log('kill', cls + '.' + meth + '(' + Array.prototype.join.call(arguments, ',') + ')\n' + st.split('\n').slice(0, 14).join('\n'));
-              // JANGAN teruskan -> cegah exit. return default.
-            };
-          } catch (e) {}
-        });
-      }, 'kill.' + cls + '.' + meth);
-    }
-    traceExit('java.lang.System', 'exit', [['int']]);
-    traceExit('java.lang.Runtime', 'exit', [['int']]);
-    traceExit('java.lang.Runtime', 'halt', [['int']]);
-    traceExit('android.os.Process', 'killProcess', [['int']]);
-
-    // --- TANGKAP EXCEPTION ASLI yang memicu kill ---
-    function dumpThrowable(tag, e) {
-      try {
-        var s = e ? e.toString() : 'null';
-        var st = e ? Java.use('android.util.Log').getStackTraceString(e) : '';
-        log('exc', tag + ' -> ' + s + '\n' + st.split('\n').slice(0, 20).join('\n'));
-      } catch (x) { log('exc', tag + ' (gagal dump: ' + x + ')'); }
-    }
-
-    // 1) jalur final: RuntimeInit$KillApplicationHandler.uncaughtException(Thread, Throwable)
-    safe(function () {
-      var K = Java.use('com.android.internal.os.RuntimeInit$KillApplicationHandler');
-      K.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (t, e) {
-        dumpThrowable('KillAppHandler', e);
-        // jangan panggil aslinya -> cegah killProcess/System.exit
-      };
-      log('exc', 'hook RuntimeInit$KillApplicationHandler');
-    }, 'exc.killapp');
-
-    // 2) jalur awal: ThreadGroup.uncaughtException(Thread, Throwable) (dipanggil sblm so.r)
-    safe(function () {
-      var TG = Java.use('java.lang.ThreadGroup');
-      TG.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (t, e) {
-        dumpThrowable('ThreadGroup<' + this.getName() + '>', e);
-        try { return this.uncaughtException(t, e); } catch (x) {}  // teruskan
-      };
-      log('exc', 'hook ThreadGroup.uncaughtException');
-    }, 'exc.tg');
-
-    // 3) handler app obfuscated (so.r) — hook nanti saat payload termuat
-    tryHookSoR();
-  });
-}
-
-var SOR_DONE = false;
-function tryHookSoR() {
-  if (SOR_DONE) return true;
-  Java.perform(function () {
-    var r; try { r = Java.use('so.r'); } catch (e) { return; }
-    try {
-      r.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (t, e) {
-        try {
-          var st = e ? Java.use('android.util.Log').getStackTraceString(e) : '';
-          log('exc', 'so.r -> ' + (e ? e.toString() : 'null') + '\n' + st.split('\n').slice(0, 24).join('\n'));
-        } catch (x) {}
-        // telan: jangan diteruskan ke RuntimeInit kill
-      };
-      SOR_DONE = true;
-      log('exc', 'hook so.r.uncaughtException');
-    } catch (e) {}
-  });
-  return SOR_DONE;
-}
 
 
 /* ==================================================================
@@ -716,10 +581,7 @@ function tryHookSoR() {
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installConscrypt();          // platform TLS — aman dipanggil awal
-  hookPinLog();                // tangkap stack pin-check saat "PIN ERROR"
-  hookRxOnError();             // cetak Throwable asli (lokasi pin gagal)
   installMapsSanitizer();      // blok ptrace anti-debug (scrub /proc di syscall hook)
-  installKillTrace();          // opt-in: trace System.exit/uncaught (SIDIVA_TRACE=1)
   installPackerTrace();
   installDlopenTrace();
   armWatchdogGate();
@@ -742,7 +604,6 @@ function boot() {
       }
     });
     if (!TAMPER_DONE) neutralizeTamperJNI();   // safety-net kalau dlopen hook terlewat
-    if (!SOR_DONE) { try { tryHookSoR(); } catch (e) {} }  // hook handler exception app
     if (!okhttpDone) { try { okhttpDone = tryHookOkHttp(); } catch (e) {} }
     if (Object.keys(seen).length >= 4 && okhttpDone) clearInterval(timer);
   }, 200);
