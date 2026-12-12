@@ -1,84 +1,92 @@
 /*
- * dump_sig.js — intip penandatanganan (x-signature / x-timestamp) & enkripsi PIN.
- * Load BARENG bypass.js:
+ * dump_sig.js (v2, ringan) — ambil AES key/IV (body) + HMAC key/message (x-signature)
+ * + header OkHttp, TANPA bikin app hang (log dipotong).
  *   frida -U -p <pid> -l bypass.js -l dump_sig.js
- * Lalu picu request (login / stock / tagging). Konsol akan mencetak:
- *   [KEY]  SecretKeySpec alg=HmacSHA256 key=<hex>
- *   [MAC]  alg=HmacSHA256 in=<canonical string hex/ascii> out=<sig hex>
- *   [CIPHER] alg=RSA/ECB/PKCS1Padding in=<PIN plaintext hex> out=<cipher hex>
- *   [HDR] x-timestamp: ...
- *   [HDR] x-signature: ...
- * Dari sini kita rekonstruksi: x-signature = HMAC(key, canonical); x-timestamp
- * ada di canonical; PIN = Enkripsi(plaintext, getPubKey) dgn algo yg sama.
+ * Lalu picu login / stock / tagging.
  */
 'use strict';
 
-function hexOf(jb) {
+function hex(jb, max) {
   try {
-    var n = jb.length, out = '';
-    for (var i = 0; i < n; i++) { var x = jb[i] & 0xff; out += (x < 16 ? '0' : '') + x.toString(16); }
-    return out;
+    var n = jb.length, lim = Math.min(n, max || 48), out = '';
+    for (var i = 0; i < lim; i++) { var x = jb[i] & 0xff; out += (x < 16 ? '0' : '') + x.toString(16); }
+    return out + (n > lim ? '…(' + n + 'B)' : '');
   } catch (e) { return '?'; }
 }
-function asciiOf(jb) {
+function txt(jb, max) {
   try {
-    var s = '';
-    for (var i = 0; i < jb.length; i++) { var x = jb[i] & 0xff; s += (x >= 32 && x < 127) ? String.fromCharCode(x) : '.'; }
-    return s;
+    var n = jb.length, lim = Math.min(n, max || 60), s = '';
+    for (var i = 0; i < lim; i++) { var x = jb[i] & 0xff; s += (x >= 32 && x < 127) ? String.fromCharCode(x) : '.'; }
+    return s + (n > lim ? '…' : '');
   } catch (e) { return '?'; }
 }
-function logp(t, m) { console.log('[' + t + '] ' + m); }
+function lp(t, m) { console.log('[' + t + '] ' + m); }
+function opmode(m) { return m === 1 ? 'ENCRYPT' : m === 2 ? 'DECRYPT' : m; }
 
 Java.perform(function () {
-  // 1) HMAC key material (HmacSHA256 dsb)
+  // AES key material
   try {
     var SKS = Java.use('javax.crypto.spec.SecretKeySpec');
     SKS.$init.overload('[B', 'java.lang.String').implementation = function (k, alg) {
-      logp('KEY', 'SecretKeySpec alg=' + alg + ' hex=' + hexOf(k) + ' ascii=' + asciiOf(k));
+      lp('KEY', 'SecretKeySpec alg=' + alg + ' key=' + hex(k, 64));
       return this.$init(k, alg);
     };
-  } catch (e) { logp('KEY', 'skip ' + e); }
+  } catch (e) {}
 
-  // 2) HMAC doFinal -> input (canonical string) + output (signature)
+  // Cipher.init -> mode + key + IV (INI yang bikin bisa reproduksi AES-CBC)
   try {
-    var Mac = Java.use('javax.crypto.Mac');
-    Mac.doFinal.overload('[B').implementation = function (a) {
+    var C = Java.use('javax.crypto.Cipher');
+    var hookInit = function (ov) {
+      ov.implementation = function () {
+        var a = Array.prototype.slice.call(arguments);
+        var s = 'mode=' + opmode(a[0]) + ' alg=' + this.getAlgorithm();
+        try { if (a[1] && a[1].getEncoded) s += ' key=' + hex(a[1].getEncoded(), 64); } catch (e) {}
+        try { if (a[2] && a[2].$className.indexOf('IvParameterSpec') >= 0) s += ' IV=' + hex(a[2].getIV(), 64); } catch (e) {}
+        lp('CIPHER-INIT', s);
+        return ov.apply(this, a);
+      };
+    };
+    C.init.overloads.forEach(function (ov) { try { hookInit(ov); } catch (e) {} });
+  } catch (e) {}
+
+  // Cipher.doFinal -> data terenkripsi/terdekripsi (dipotong)
+  try {
+    var C2 = Java.use('javax.crypto.Cipher');
+    C2.doFinal.overload('[B').implementation = function (a) {
       var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
       var out = this.doFinal(a);
-      logp('MAC', 'alg=' + alg + '\n  in  hex=' + hexOf(a) + '\n  in  txt=' + asciiOf(a) + '\n  out hex=' + hexOf(out));
+      lp('CIPHER', alg + ' in=' + hex(a, 40) + ' out=' + txt(out, 80));
       return out;
     };
-  } catch (e) { logp('MAC', 'skip ' + e); }
+  } catch (e) {}
 
-  // 3) Cipher (PIN) -> plaintext & ciphertext + algorithm
+  // Mac.init(key) + Mac.doFinal(msg) -> x-signature
   try {
-    var Cipher = Java.use('javax.crypto.Cipher');
-    Cipher.doFinal.overload('[B').implementation = function (a) {
+    var M = Java.use('javax.crypto.Mac');
+    M.init.overload('java.security.Key').implementation = function (k) {
+      try { lp('MACKEY', 'alg=' + this.getAlgorithm() + ' key=' + hex(k.getEncoded(), 64)); } catch (e) {}
+      return this.init(k);
+    };
+    M.doFinal.overload('[B').implementation = function (a) {
       var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
       var out = this.doFinal(a);
-      logp('CIPHER', 'alg=' + alg + '\n  in  hex=' + hexOf(a) + '\n  in  txt=' + asciiOf(a) + '\n  out hex=' + hexOf(out));
+      lp('MAC', alg + '\n  msg txt=' + txt(a, 160) + '\n  msg hex=' + hex(a, 48) + '\n  sig=' + hex(out, 48));
       return out;
     };
-    Cipher.doFinal.overload('[B', 'int', 'int').implementation = function (a, o, l) {
-      var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
-      var out = this.doFinal(a, o, l);
-      logp('CIPHER', 'alg=' + alg + ' (chunk) out=' + hexOf(out));
-      return out;
-    };
-  } catch (e) { logp('CIPHER', 'skip ' + e); }
+  } catch (e) {}
 
-  // 4) Header OkHttp (x-timestamp / x-signature / lain)
+  // Header OkHttp
   try {
     var RB = Java.use('okhttp3.Request$Builder');
     ['addHeader', 'header'].forEach(function (mn) {
       try {
         RB[mn].overload('java.lang.String', 'java.lang.String').implementation = function (k, v) {
-          logp('HDR', k + ': ' + v);
+          lp('HDR', k + ': ' + (('' + v).length > 120 ? ('' + v).slice(0, 120) + '…' : v));
           return this[mn](k, v);
         };
       } catch (e) {}
     });
-  } catch (e) { logp('HDR', 'skip ' + e); }
+  } catch (e) {}
 
-  logp('DUMP', 'dump_sig aktif — picu request (login/stock/tagging) sekarang');
+  lp('DUMP', 'dump_sig v2 aktif (log dipotong). Picu tagging sekarang.');
 });
