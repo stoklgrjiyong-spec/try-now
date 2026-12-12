@@ -426,6 +426,26 @@ function installAntiTamper() {
  *    - hook native getSSLKey/getSSLKey2 (di libnative-lib / VOS) untuk LOG key
  * ================================================================== */
 // Dipanggil AWAL: hanya platform Conscrypt (selalu ada, tak butuh payload).
+// Tangkap stacktrace saat app log "PIN ERROR"/"PROB" -> temukan method pin-check.
+function hookPinLog() {
+  Java.perform(function () {
+    try {
+      var L = Java.use('android.util.Log');
+      L.println_native.implementation = function (prio, tag, msg) {
+        try {
+          var t = '' + tag, m = '' + msg;
+          if (/PROB|PIN/i.test(t) || /PIN|pin/i.test(m)) {
+            var st = L.getStackTraceString(Java.use('java.lang.Throwable').$new()).split('\n').slice(0, 22).join('\n');
+            log('PINLOG', t + ' | ' + m + '\n' + st);
+          }
+        } catch (e) {}
+        return this.println_native(prio, tag, msg);
+      };
+      log('PINLOG', 'Log.println_native hooked — pin-check akan muncul di sini');
+    } catch (e) { log('PINLOG', 'hook err ' + e); }
+  });
+}
+
 function installConscrypt() {
   Java.perform(function () {
     safe(function () {
@@ -668,6 +688,7 @@ function tryHookSoR() {
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installConscrypt();          // platform TLS — aman dipanggil awal
+  hookPinLog();                // tangkap stack pin-check saat "PIN ERROR"
   installMapsSanitizer();      // blok ptrace anti-debug (scrub /proc di syscall hook)
   installKillTrace();          // opt-in: trace System.exit/uncaught (SIDIVA_TRACE=1)
   installPackerTrace();
