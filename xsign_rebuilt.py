@@ -181,7 +181,11 @@ def self_test() -> None:
     assert len(sig_ct) == 96 and len(b64(sig_ct)) == 128
     ts_ct = aes_ecb_enc(b"2026-12-12T17:35:41.179", KEYS_CAPTURE["ts_key"])
     assert len(ts_ct) == 32 and len(b64(ts_ct)) == 44
-    print("[ok] HMAC == trace (x2); panjang blob/ct/RSA-input == 88/96/128 & 32/44")
+
+    # PIN: trace in=32323232 ("2222"), key=EB3BBF...+1d1e1f -> b64 di payload & path
+    assert encrypt_pin("2222") == "XrHT9pmy9B8WtUGmuvVBNw=="
+    print("[ok] HMAC == trace (x2); PIN == trace; "
+          "panjang blob/ct/RSA-input == 88/96/128 & 32/44")
 
 
 # ---------------------------------------------------------------- demo
