@@ -108,6 +108,34 @@ Java.perform(function () {
     };
   } catch (e) {}
 
+  // HmacUtils.getHmac — log argumen asli + return (sumber kebenaran transformasi key)
+  try {
+    var HU = Java.use('com.base.app.network.hmac.HmacUtils');
+    HU.getHmac.overloads.forEach(function (ov) {
+      try {
+        var sig = ov.argumentTypes.map(function (t) { return t.className; }).join(',');
+        lp('HUTYPES', 'getHmac(' + sig + ')');
+        ov.implementation = function () {
+          var a = Array.prototype.slice.call(arguments);
+          var r = ov.apply(this, a);
+          try {
+            var parts = a.map(function (v, i) {
+              try {
+                if (v === null) return 'null';
+                if (typeof v === 'string') return JSON.stringify(v);
+                if (v && v.length !== undefined) return '[' + v.$className + ']' + hexAll(v);
+                return '[' + (v.$className || typeof v) + ']' + v;
+              } catch (e) { return '?'; }
+            }).join(' ');
+            var ret = (typeof r === 'string') ? JSON.stringify(r) : ('' + r);
+            lp('HHMAC', 'args=' + parts + ' ret=' + ret);
+          } catch (e) {}
+          return r;
+        };
+      } catch (e) {}
+    });
+  } catch (e) { lp('HUTYPES', 'HmacUtils tidak ketemu: ' + e); }
+
   // Mac.init + Mac.doFinal -> x-signature
   // SEMUA overload init di-hook: sebagian request (claim-tagging, pin) pakai
   // init(Key, AlgorithmParameterSpec) yang sebelumnya tidak ter-log.
