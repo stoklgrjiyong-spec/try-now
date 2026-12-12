@@ -489,24 +489,31 @@ function installConscrypt() {
 // OkHttp hanya ada SETELAH payload dex di-decrypt -> hook saat kelas muncul.
 // Mengembalikan true bila sudah berhasil (untuk berhenti polling).
 function tryHookOkHttp() {
-  if (Java.available && Java.androidVersion) {
-    var ok = false;
-    try { Java.use('okhttp3.CertificatePinner'); ok = true; } catch (e) {}
-    if (!ok) return false;
-  } else return false;
+  if (!(Java.available && Java.androidVersion)) return false;
+  // OkHttp di-R8: CertificatePinner -> okhttp3.a (method b = check).
+  // Cek apakah salah satu varian ada.
+  var present = false;
+  try { Java.use('okhttp3.a'); present = true; } catch (e) {}
+  if (!present) { try { Java.use('okhttp3.CertificatePinner'); present = true; } catch (e) {} }
+  if (!present) return false;
 
   Java.perform(function () {
-    safe(function () {
-      var CP = Java.use('okhttp3.CertificatePinner');
-      CP.check.overload('java.lang.String', 'java.util.List').implementation = function (host, pins) {
-        log('ssl', 'CertificatePinner.check(' + host + ') -> bypass');
-      };
-      // OkHttp 4.x internal API
+    // Hook CertificatePinner.check -> no-op. Nama beda: obf (a#b) / normal (CertificatePinner#check).
+    [['okhttp3.a', ['b', 'check', 'check$okhttp']],
+     ['okhttp3.CertificatePinner', ['check', 'check$okhttp']]].forEach(function (pair) {
       try {
-        CP['check$okhttp'].overload('java.lang.String', 'java.util.function.Function').implementation = function () {};
+        var CP = Java.use(pair[0]);
+        pair[1].forEach(function (mn) {
+          try {
+            var m = CP[mn];
+            if (m && m.overloads) {
+              m.overloads.forEach(function (o) { o.implementation = function () { /* pin check dibypass */ }; });
+              log('ssl', pair[0] + '#' + mn + ' -> no-op (' + m.overloads.length + ' overload)');
+            }
+          } catch (e) {}
+        });
       } catch (e) {}
-      log('ssl', 'okhttp3.CertificatePinner.check bypassed');
-    }, 'ssl.certpinner');
+    });
     safe(function () {
       var v = Java.use('okhttp3.internal.tls.OkHostnameVerifier');
       v.verify.overloads.forEach(function (o) { o.implementation = function () { return true; }; });
