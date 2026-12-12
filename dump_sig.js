@@ -39,6 +39,19 @@ function txt(jb, max) {
 }
 function lp(t, m) { try { console.log('[' + t + '] ' + m); } catch (e) {} }
 function opmode(m) { return m === 1 ? 'ENCRYPT' : m === 2 ? 'DECRYPT' : m; }
+function tid() { try { return '' + Java.use('java.lang.Thread').currentThread().getId(); } catch (e) { return '?'; } }
+function caller() {
+  try {
+    var T = Java.use('java.lang.Throwable');
+    var s = Java.use('android.util.Log').getStackTraceString(T.$new());
+    var lines = s.split('\n'), out = [];
+    for (var i = 1; i < lines.length && out.length < 4; i++) {
+      var m = ('' + lines[i]).match(/at\s+([^(]+)/);
+      if (m) out.push(m[1]);
+    }
+    return out.join(' < ');
+  } catch (e) { return '?'; }
+}
 
 Java.perform(function () {
   // AES key material (32B key -> hex penuh; 64B ke atas dipotong oleh hex())
@@ -111,6 +124,7 @@ Java.perform(function () {
               var enc = k.getEncoded();
               s += ' key=' + (enc ? hexAll(enc) : 'null');
             }
+            s += ' tid=' + tid() + ' at=' + caller();
             lp('MACKEY', s);
           } catch (e) {}
           return r;
@@ -121,7 +135,7 @@ Java.perform(function () {
       var out = this.doFinal(a);
       try {
         var alg = ''; try { alg = this.getAlgorithm(); } catch (e) {}
-        lp('MAC', alg + '\n  msg txt=' + txt(a, 160) + '\n  msg hex=' + hex(a, 48) + '\n  sig=' + hex(out, 48));
+        lp('MAC', alg + '\n  tid=' + tid() + '\n  msg txt=' + txt(a, 160) + '\n  msg hex=' + hex(a, 48) + '\n  sig=' + hex(out, 48));
       } catch (e) {}
       return out;
     };
