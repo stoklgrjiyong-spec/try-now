@@ -448,6 +448,25 @@ function hookPinLog() {
   });
 }
 
+// Cetak Throwable asli yang sampai ke onError RxJava (lokasi pin gagal).
+function hookRxOnError() {
+  Java.perform(function () {
+    ['Xe.g', 'Xe.b', 'D9.d'].forEach(function (cls) {
+      try {
+        var C = Java.use(cls);
+        C.onError.overload('java.lang.Throwable').implementation = function (t) {
+          try {
+            var st = Java.use('android.util.Log').getStackTraceString(t).split('\n').slice(0, 28).join('\n');
+            log('ONERR', cls + '.onError: ' + t + '\n' + st);
+          } catch (e) {}
+          return this.onError(t);
+        };
+        log('ONERR', 'hooked ' + cls + '.onError');
+      } catch (e) { log('ONERR', 'skip ' + cls + ': ' + e); }
+    });
+  });
+}
+
 function installConscrypt() {
   Java.perform(function () {
     safe(function () {
@@ -691,6 +710,7 @@ function boot() {
   log('boot', 'SiDIVA bypass aktif');
   installConscrypt();          // platform TLS — aman dipanggil awal
   hookPinLog();                // tangkap stack pin-check saat "PIN ERROR"
+  hookRxOnError();             // cetak Throwable asli (lokasi pin gagal)
   installMapsSanitizer();      // blok ptrace anti-debug (scrub /proc di syscall hook)
   installKillTrace();          // opt-in: trace System.exit/uncaught (SIDIVA_TRACE=1)
   installPackerTrace();
