@@ -445,6 +445,38 @@ function installConscrypt() {
   });
 }
 
+// RASP V-Key: cek "Developer options / USB debugging aktif" lewat Settings.
+// Paksa nilai-nilai ini 0 supaya dialog "disable your developer settings" tidak muncul.
+function installAntiDevSettings() {
+  var BLOCK = { adb_enabled: 1, development_settings_enabled: 1,
+                verifier_verify_adb_installs: 1, adb_wifi_enabled: 1 };
+  ['Global', 'Secure', 'System'].forEach(function (ns) {
+    safe(function () {
+      var C = Java.use('android.provider.Settings$' + ns);
+      C.getInt.overloads.forEach(function (ov) {
+        ov.implementation = function () {
+          var a = Array.prototype.slice.call(arguments);
+          try { if (BLOCK['' + a[1]] !== undefined) return 0; } catch (e) {}
+          return ov.apply(this, a);
+        };
+      });
+    }, 'devsettings.' + ns);
+  });
+  safe(function () {
+    var SP = Java.use('android.os.SystemProperties');
+    SP.get.overload('java.lang.String').implementation = function (k) {
+      var r = this.get(k);
+      try {
+        if (k === 'ro.debuggable') return '0';
+        if (k === 'service.adb.root') return '0';
+        if (k === 'ro.secure') return '1';
+      } catch (e) {}
+      return r;
+    };
+  }, 'devsettings.sysprops');
+  log('root', 'anti-devsettings hooks installed');
+}
+
 // OkHttp hanya ada SETELAH payload dex di-decrypt -> hook saat kelas muncul.
 // Mengembalikan true bila sudah berhasil (untuk berhenti polling).
 function tryHookOkHttp() {
@@ -580,6 +612,7 @@ function installDlopenTrace() {
  * ================================================================== */
 function boot() {
   log('boot', 'SiDIVA bypass aktif');
+  safe(installAntiDevSettings, 'anti-devsettings');  // cek developer-options/ADB
   installConscrypt();          // platform TLS — aman dipanggil awal
   installMapsSanitizer();      // blok ptrace anti-debug (scrub /proc di syscall hook)
   installPackerTrace();
