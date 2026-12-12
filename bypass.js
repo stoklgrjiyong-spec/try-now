@@ -431,7 +431,9 @@ function hookPinLog() {
   Java.perform(function () {
     try {
       var L = Java.use('android.util.Log');
-      L.println_native.implementation = function (prio, tag, msg) {
+      // signature Android: println_native(int bufID, int priority, String tag, String msg)
+      var ov = L.println_native.overload('int', 'int', 'java.lang.String', 'java.lang.String');
+      ov.implementation = function (buf, prio, tag, msg) {
         try {
           var t = '' + tag, m = '' + msg;
           if (/PROB|PIN/i.test(t) || /PIN|pin/i.test(m)) {
@@ -439,9 +441,9 @@ function hookPinLog() {
             log('PINLOG', t + ' | ' + m + '\n' + st);
           }
         } catch (e) {}
-        return this.println_native(prio, tag, msg);
+        return ov.call(this, buf, prio, tag, msg);
       };
-      log('PINLOG', 'Log.println_native hooked — pin-check akan muncul di sini');
+      log('PINLOG', 'Log.println_native(int,int,String,String) hooked');
     } catch (e) { log('PINLOG', 'hook err ' + e); }
   });
 }
