@@ -264,6 +264,36 @@ function neutralizeTamperJNI() {
     } catch (e) { log('frida', 'patch 0x17a0 err: ' + e); }
   }
 
+  // 1b) Patch presisi arm64 (signature-verified). Struktur arm64:
+  //   JNI_OnLoad(0x10e0) -> bl 0x16b8 (DETEKTOR lengkap: socket/connect 27042
+  //   inline svc + bl battery) ; lalu RegisterNatives (aman).
+  //   Battery: 0x2130, 0x24e4, 0x286c, 0x3084, 0x36bc — juga dipanggil
+  //   dispatcher 0x1ae4. Jadi: nop detektor 0x16b8 + semua fungsi battery
+  //   (return "bersih") -> tak ada jalur ke crash-injector @0x1a80.
+  if (Process.arch === 'arm64') {
+    var arm64_targets = [
+      [0x16b8, [0xff, 0x03, 0x01, 0xd1]], // sub sp,sp,#0x40  (detektor)
+      [0x2130, [0xfd, 0x7b, 0xbe, 0xa9]], // stp x29,x30
+      [0x24e4, [0xff, 0x83, 0x02, 0xd1]], // sub sp,sp,#0xa0
+      [0x286c, [0xe9, 0x23, 0xb9, 0x6d]], // stp d9,d8
+      [0x3084, [0xfd, 0x7b, 0xba, 0xa9]], // stp x29,x30
+      [0x36bc, [0x48, 0x00, 0x00, 0xb0]]  // adrp x8
+    ];
+    arm64_targets.forEach(function (t) {
+      try {
+        var p = mod.base.add(t[0]);
+        var b = new Uint8Array(p.readByteArray(4));
+        var sig = t[1];
+        if (b[0] === sig[0] && b[1] === sig[1] && b[2] === sig[2] && b[3] === sig[3]) {
+          Interceptor.replace(p, new NativeCallback(function () { return 0; }, 'int', []));
+          log('frida', '[' + LIB.tamper + ' arm64] @' + t[0].toString(16) + ' di-nop (signature cocok)');
+        } else {
+          log('frida', '[' + LIB.tamper + ' arm64] @' + t[0].toString(16) + ' signature beda — skip');
+        }
+      } catch (e) { log('frida', 'arm64 patch @' + t[0].toString(16) + ' err: ' + e); }
+    });
+  }
+
   // 2) Defense-in-depth (offset-free, semua build): guard dlsym + connect.
   hookConnectProbe();
   hookDlsym();
