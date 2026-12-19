@@ -551,8 +551,9 @@ class Session:
         hdrs = dict(headers or {})
         if self.cookies:
             hdrs["Cookie"] = self._cookie_header()
-        if self.proxy:
-            conn = open_tunnel(urlparse("https://" + parsed.hostname + (":" + str(parsed.port) if parsed.port else "")), self.proxy, timeout)
+        use_proxy = self.proxy if parsed.hostname not in ("127.0.0.1", "localhost", "::1") else None
+        if use_proxy:
+            conn = open_tunnel(urlparse("https://" + parsed.hostname + (":" + str(parsed.port) if parsed.port else "")), use_proxy, timeout)
             # request over tunnel uses origin-form path on the target
         else:
             conn = open_tunnel(parsed, None, timeout)
@@ -1928,8 +1929,21 @@ def cmd_login(log, args):
     base = args.base_url.rstrip("/")
     locale = "en-ID"
 
-    email = args.email or _ask("Netflix email: ")
-    password = args.password or _ask_secret("Netflix password: ")
+    cfg = load_config()
+    lcfg = cfg.get("login") if isinstance(cfg.get("login"), dict) else {}
+    email = (args.email or lcfg.get("email") or cfg.get("username") or cfg.get("email"))
+    if not email:
+        email = _ask("Netflix email: ")
+    password = (args.password or lcfg.get("password") or cfg.get("password"))
+    if not password:
+        password = _ask_secret("Netflix password: ")
+    if lcfg.get("email") != email or lcfg.get("password") != password:
+        try:
+            save_login_credentials(email, password)
+            print("[config] login credentials saved to config.json")
+        except Exception as ex:
+            print(f"[config] could not save credentials: {ex}")
+    print(f"[lok] account: {email}")
     profile = {"email": email, "password": password, "name": args.name, "card": None}
 
     session = Session(base_url=base, proxy=args.proxy)
@@ -1998,6 +2012,31 @@ def load_config():
         except Exception:
             pass
     return {}
+
+
+def _config_write_path():
+    here = Path(__file__).resolve().parent / "config.json"
+    cwd = Path.cwd() / "config.json"
+    return cwd if cwd.is_file() else here
+
+
+def save_login_credentials(email, password):
+    """Persist login email/password into config.json under "login"."""
+    path = _config_write_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    login = data.get("login")
+    if not isinstance(login, dict):
+        login = {}
+    login["email"] = email
+    login["password"] = password
+    data["login"] = login
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def main(argv=None):

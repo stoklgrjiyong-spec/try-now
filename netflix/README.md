@@ -52,6 +52,11 @@ python3 netflix_flow.py
 python3 netflix_flow.py login
 ```
 
+Login credentials: `config.json` supports `"login": {"email": "...", "password": "..."}`.
+If present, `login` mode uses them without prompting; if you type email/password
+interactively, they are saved into `config.json` under `login` automatically
+(and reused on the next run). `--email`/`--password` override config.
+
 ### How it works (screen-driven)
 
 Each live response returns a CLCS screen. The script:
