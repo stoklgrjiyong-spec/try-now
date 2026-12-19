@@ -74,10 +74,13 @@ Each live response returns a CLCS screen. The script:
 ### Proxy (Indonesian IP)
 
 The default `id-en` flow and reCAPTCHA checks expect an Indonesian client IP.
-Pass the proxy URL (also read from `NETFLIX_PROXY`):
+Proxy precedence: `--proxy` > `NETFLIX_PROXY` env > `config.json`
+(`{"proxy": "http://user:pass@host:port"}`, searched in CWD then script dir).
+`config.json` in this folder already contains the working Indonesian proxy.
 
 ```bash
-python3 netflix_flow.py --proxy http://user:pass@host:port
+python3 netflix_flow.py              # uses config.json proxy automatically
+python3 netflix_flow.py --proxy http://user:pass@host:port   # override
 ```
 
 Without an ID IP Netflix redirects to the SG flow (`identification` screen

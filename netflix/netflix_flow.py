@@ -1986,6 +1986,20 @@ def cmd_mint(log, args):
     return 0
 
 
+def load_config():
+    """Load config.json from CWD or the script directory (proxy, optional settings)."""
+    here = Path(__file__).resolve().parent
+    for cand in (Path.cwd() / "config.json", here / "config.json"):
+        try:
+            if cand.is_file():
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Netflix signup flow driver from HAR")
     p.add_argument("har", nargs="?", help="HAR file (optional for run/mint)")
@@ -2029,6 +2043,17 @@ def main(argv=None):
     p.add_argument("--send-recaptcha", action="store_true",
                    help="include minted reCAPTCHA tokens in screen updates (default: omit)")
     args = p.parse_args(argv)
+    cfg = load_config()
+    if not args.proxy and cfg.get("proxy"):
+        args.proxy = cfg["proxy"]
+        p_host = parse_proxy(args.proxy)
+        if p_host:
+            print(f"[config] proxy -> {p_host['host']}:{p_host['port']}")
+    if args.timeout == 20.0 and cfg.get("timeout"):
+        try:
+            args.timeout = float(cfg["timeout"])
+        except Exception:
+            pass
     modes = ("run", "login", "plan", "dry", "live", "mint", "rek", "lok", "ark")
     if args.har in modes and args.mode == "run":
         args.mode = args.har
