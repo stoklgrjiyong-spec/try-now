@@ -99,13 +99,25 @@ python3 netflix_flow.py --no-proxy   # direct (region mismatch may fail)
 Without an ID IP Netflix redirects to the SG flow (`identification` screen
 different from the `id-en` signup flow).
 
+### Fingerprint / anti-bot
+
+- `--impersonate firefox160` uses `curl_cffi` (TLS + HTTP/2 Firefox impersonation,
+  persistent connection, HAR header order). Default from `config.json`
+  (`"impersonate": "firefox160"`).
+- DataImpulse proxy rotates the exit IP on every request unless a sticky session
+  id is in the username: `user__cr.id__sessid-<id>`. A stable Indonesian IP is
+  required for the login/session to hold; `config.json` uses a sticky id.
+- `--no-proxy` ignores config/env proxy (direct connection).
+- `--locale en-ID` (default) or `en-SG` etc.
+
 ### reCAPTCHA
 
 Screen updates omit the optional `recaptchaResponseToken` fields by default
-(the server accepts the request without them; sending a low-score minted token
-makes the server re-render the same screen). `RecaptchaMinter` (anchor →
-`enterprise/reload` protobuf) is still available via `--send-recaptcha` and
-`python3 netflix_flow.py mint --site-key <key>`.
+(the server accepts the request without them; a low-score minted token makes
+the server re-render the same screen with "Something went wrong").
+Minting options: `--recaptcha-provider mint` (anchor → `enterprise/reload`)
+or `--recaptcha-provider capsolver` (CapSolver API, needs `CAPSOLVER_API_KEY`),
+plus standalone `python3 netflix_flow.py mint --site-key <key>`.
 
 ### Other modes
 

@@ -615,6 +615,10 @@ class Session:
         if use_proxy and self.proxy_url:
             proxies = {"http": self.proxy_url, "https": self.proxy_url}
         sess = self._cffi or creq.Session(impersonate=self.impersonate)
+        try:
+            sess.cookies.clear()  # we manage cookies ourselves via the Cookie header
+        except Exception:
+            pass
         r = sess.request(method, url, headers=h, data=body, timeout=timeout,
                          proxies=proxies, allow_redirects=False)
         status = r.status_code
