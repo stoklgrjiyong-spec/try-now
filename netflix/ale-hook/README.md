@@ -9,6 +9,7 @@ the `encryptedCard`/`AleProvision` artifacts after the fact.
 | File | Purpose |
 |---|---|
 | `hook-console.js` | **Console-only version** — paste into DevTools console, no extension/server |
+| `recaptcha-mint.js` | Console snippet: mints the 4 reCAPTCHA Enterprise tokens needed by `netflix_flow.py live` |
 | `hook.js` | MAIN-world WebCrypto hook for the add-on build (same hooks + optional collector POST) |
 | `manifest.json` | Firefox MV3 add-on, `content_scripts` with `"world": "MAIN"`, `run_at: document_start` (Firefox 128+) |
 | `manifest-fallback.json` | Fallback for older Firefox: isolated-world content script that injects `hook.js` via `<script>` |

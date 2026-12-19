@@ -55,7 +55,8 @@
     return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   };
   const derToPem = (u8, label) => {
-    const b64 = toB64u(u8).replace(/-/g, '+').replace(/_/g, '/');
+    let b64 = toB64u(u8).replace(/-/g, '+').replace(/_/g, '/');
+    b64 += '='.repeat((4 - (b64.length % 4)) % 4);
     const lines = b64.match(/.{1,64}/g) || [];
     return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
   };

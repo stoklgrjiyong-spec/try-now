@@ -33,6 +33,102 @@ python3 netflix_decode.py dl/netflixregis.bin report
 python3 netflix_decode.py dl/netflixregis.bin decrypt --capture ale-capture.json
 ```
 
+## Features
+
+| Feature | Mode (aliases) | Flow |
+|---|---|---|
+| **REK** — registration / signup | `run` (default, alias `rek`) | interactive email + password (+ card at `ENTER_CARD`) → emailRegisterSendLink → emailRegisterLinkSent → registration → AleProvision → planSelection → PAYMENT_PICKER → ENTER_CARD |
+| **LOK / ARK** — login to `/browse` | `login` (aliases `lok`, `ark`) | interactive email + password → `CLCSHookV2` GraphQL → identification → collectOtp → "Use password instead" → passwordLogin → CLCSSendFeedback → GET `/browse` → `CLCSInterstitialProfileGate` |
+
+Everything is driven through `/graphql` (`CLCSWebInitSignup`, `CLCSHookV2`,
+`CLCSScreenUpdate`, `AleProvision`, `CLCSPreloadScreens`, `CLCSSendFeedback`,
+`CLCSInterstitialProfileGate`). No HAR file is required.
+
+```bash
+# REK (signup) — default mode; prompts email, password, then card details
+python3 netflix_flow.py
+
+# LOK/ARK (login -> /browse)
+python3 netflix_flow.py login
+```
+
+### How it works (screen-driven)
+
+Each live response returns a CLCS screen. The script:
+
+1. Reads the screen's `componentTree` and the submit button's
+   `requestScreenUpdate_inputFieldRequirements` to know exactly which fields,
+   types, `required` flags, initial values and `shouldEncrypt` flags are needed.
+2. Fills them: user values (email / password / name / card), screen defaults,
+   `countryCode`/`countryIsoCode` from the screen, etc.
+3. Encrypts `shouldEncrypt` fields as JWE `dir/A128GCM` with the live ALE key
+   (calls `AleProvision` with a fresh RSA-OAEP-2048 keypair when the screen has
+   `shouldProvisionAle: true`, then unwraps `wrappedkey`).
+4. Builds `encryptedCard` from the screen's `encryptCard_publicKey`
+   (RSA-OAEP-SHA1) for `ENTER_CARD`.
+5. Handles preload screens (`CLCSPreloadScreens`), poll effects, active error
+   alerts, in-app navigation (`/browse`) + `CLCSSendFeedback`.
+6. Stops cleanly on no-progress (same screen/state returned) and prints new
+   error texts (e.g. "Incorrect password..."), and on `authenticationLinkSent`.
+
+### Proxy (Indonesian IP)
+
+The default `id-en` flow and reCAPTCHA checks expect an Indonesian client IP.
+Pass the proxy URL (also read from `NETFLIX_PROXY`):
+
+```bash
+python3 netflix_flow.py --proxy http://user:pass@host:port
+```
+
+Without an ID IP Netflix redirects to the SG flow (`identification` screen
+different from the `id-en` signup flow).
+
+### reCAPTCHA
+
+Screen updates omit the optional `recaptchaResponseToken` fields by default
+(the server accepts the request without them; sending a low-score minted token
+makes the server re-render the same screen). `RecaptchaMinter` (anchor →
+`enterprise/reload` protobuf) is still available via `--send-recaptcha` and
+`python3 netflix_flow.py mint --site-key <key>`.
+
+### Other modes
+
+| Mode | Purpose |
+|---|---|
+| `plan` / `dry` | inspect a HAR capture (needs HAR) |
+| `live` | replay HAR step sequence (needs HAR) |
+| `mint` | standalone reCAPTCHA token mint |
+
+## Live replay (HAR step sequence)
+
+`netflix_flow.py live` bootstraps fresh cookies, chains live `serverState` /
+`serverScreenUpdate`, generates fresh ALE RSA keypairs, encrypts
+`email`/`password` as JWE, builds `encryptedCard` with the live payment public
+key, and mints reCAPTCHA Enterprise tokens headlessly:
+
+  GET  recaptcha/enterprise/anchor?...  -> <input id="recaptcha-token" value="03AIVhkD...">
+  POST recaptcha/enterprise/reload?k=KEY (small protobuf) -> )]}' ["rresp","0cAIVhkD..."]
+
+Auto-mint is on by default (`--no-recaptcha-auto` disables). Optional manual
+tokens still work via `--recaptcha-tokens recaptcha-tokens.json` (minted with
+`ale-hook/recaptcha-mint.js`).
+
+```bash
+python3 netflix_flow.py dl/netflixregisnew.har live \
+  --email you@example.com --password 'YourPass123!' --name 'Your Name' \
+  --card-number 4111111111111111 --card-exp-month 12 --card-exp-year 29 \
+  --card-cvv 123 --card-zip 12345 \
+  --delay 0.5 --out captures --save-cookies cookies.json
+
+# standalone mint test:
+python3 netflix_flow.py dl/netflixregisnew.har mint \
+  --site-key 6LdqW_EqAAAAAO87Fb_kcZfNzs0IqJRcKiJDYpUv
+```
+
+Useful flags: `--plan-choice`, `--reuse-har-card`, `--device-data FILE`,
+`--stop-at-op NAME`, `--reuse-har-secrets` (mock/debug), `--no-bootstrap`,
+`--seed-har-cookies`, `--continue-on-error`, `--verbose`.
+
 ## Flow summary (from the HAR)
 
 ```

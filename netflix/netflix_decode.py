@@ -576,6 +576,20 @@ def gather_jwe_fields(log):
     return facts
 
 
+def _fix_pem_padding(pem):
+    """Older hook builds stripped base64 '=' padding from the PKCS#8 PEM.
+    Re-pad it if the strict PEM loader rejects it."""
+    lines = [ln.strip() for ln in pem.strip().splitlines() if ln.strip()]
+    if len(lines) < 3 or not lines[0].startswith("-----BEGIN") or not lines[-1].startswith("-----END"):
+        return pem
+    body = "".join(lines[1:-1]).replace(" ", "")
+    if "=" not in body and len(body) % 4:
+        body += "=" * (-len(body) % 4)
+        wrapped = "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
+        return f"{lines[0]}\n{wrapped}\n{lines[-1]}\n"
+    return pem
+
+
 def capture_keys(capture_path, facts):
     """Load key material from a hook capture (ale-capture.json) -> {kid: key}."""
     if not HAVE_CRYPTO:
@@ -616,9 +630,17 @@ def capture_keys(capture_path, facts):
         pem = kp.get("private_key_pem")
         if not pem:
             continue
+        try:
+            priv = serialization.load_pem_private_key(pem.encode(), password=None)
+        except Exception:
+            pem = _fix_pem_padding(pem)
+            try:
+                priv = serialization.load_pem_private_key(pem.encode(), password=None)
+            except Exception as ex:
+                print(f"  capture keypair: bad PEM ({type(ex).__name__}: {ex})")
+                continue
         pem_b = pem.encode()
         try:
-            priv = serialization.load_pem_private_key(pem_b, password=None)
             pub_der = priv.public_key().public_bytes(
                 serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
             fp = hashlib.sha256(pub_der).hexdigest()
