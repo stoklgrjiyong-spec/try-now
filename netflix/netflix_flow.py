@@ -53,6 +53,7 @@ import socket
 import random
 import re
 import getpass
+import secrets
 import uuid
 import argparse
 import hashlib
@@ -509,6 +510,21 @@ def parse_proxy(proxy):
     return {"host": p.hostname, "port": p.port or 8080, "auth": auth}
 
 
+def ensure_sticky_proxy(proxy):
+    """DataImpulse: append __sessid-<rand> to a rotating username so all
+    requests of one run exit through the same Indonesian IP."""
+    if not proxy:
+        return proxy
+    p = urlparse(proxy if "://" in proxy else "http://" + proxy)
+    host = p.hostname or ""
+    user = p.username or ""
+    if "dataimpulse" not in host or "sessid" in user:
+        return proxy
+    user2 = f"{user}__sessid-{secrets.token_hex(4)}"
+    auth = f"{user2}:{p.password}" if p.password is not None else user2
+    return f"{p.scheme}://{auth}@{host}:{p.port or 823}"
+
+
 def open_tunnel(parsed, proxy, timeout):
     """Return an HTTPS/HTTP connection to parsed URL, tunnelled via proxy if set."""
     if proxy:
@@ -527,12 +543,21 @@ def open_tunnel(parsed, proxy, timeout):
 # -------------------------------------------------------------- session ------
 
 class Session:
-    def __init__(self, base_url="https://www.netflix.com", proxy=None):
+    def __init__(self, base_url="https://www.netflix.com", proxy=None, impersonate=None):
         self.base_url = base_url.rstrip("/")
         self.cookies = {}
         self.toplevel_uuid = str(uuid.uuid4())
         self.last_server_state = None
+        self.proxy_url = proxy
         self.proxy = parse_proxy(proxy)
+        self.impersonate = impersonate
+        self._cffi = None
+        if impersonate:
+            try:
+                from curl_cffi import requests as creq
+                self._cffi = creq.Session(impersonate=impersonate)
+            except Exception:
+                self._cffi = None
 
     def _cookie_header(self):
         return "; ".join(f"{k}={v}" for k, v in self.cookies.items() if v is not None)
@@ -552,6 +577,8 @@ class Session:
         if self.cookies:
             hdrs["Cookie"] = self._cookie_header()
         use_proxy = self.proxy if parsed.hostname not in ("127.0.0.1", "localhost", "::1") else None
+        if self.impersonate:
+            return self._request_curl_cffi(method, url, hdrs, body, timeout, use_proxy)
         if use_proxy:
             conn = open_tunnel(urlparse("https://" + parsed.hostname + (":" + str(parsed.port) if parsed.port else "")), use_proxy, timeout)
             # request over tunnel uses origin-form path on the target
@@ -572,6 +599,39 @@ class Session:
         elif enc == "deflate":
             raw = zlib.decompress(raw)
         self._absorb_cookies(resp_headers)
+        return status, resp_headers, raw
+
+    def _request_curl_cffi(self, method, url, hdrs, body, timeout, use_proxy):
+        try:
+            from curl_cffi import requests as creq
+        except Exception as ex:
+            raise RuntimeError(f"curl_cffi not available: {ex}")
+        h = dict(hdrs)
+        # let curl_cffi manage framing headers
+        for k in ("content-length", "host", "accept-encoding", "connection", "te"):
+            for kk in [x for x in h if x.lower() == k]:
+                h.pop(kk, None)
+        proxies = None
+        if use_proxy and self.proxy_url:
+            proxies = {"http": self.proxy_url, "https": self.proxy_url}
+        sess = self._cffi or creq.Session(impersonate=self.impersonate)
+        r = sess.request(method, url, headers=h, data=body, timeout=timeout,
+                         proxies=proxies, allow_redirects=False)
+        status = r.status_code
+        raw = r.content
+        resp_headers = list(r.headers.multi_items()) if hasattr(r.headers, "multi_items") else list(r.headers.items())
+        # curl decompresses gzip automatically -> only decompress if still compressed
+        if raw[:2] == b"\x1f\x8b":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        try:
+            for ck in r.cookies.jar:
+                if ck.name:
+                    self.cookies[ck.name] = ck.value
+        except Exception:
+            pass
         return status, resp_headers, raw
 
     def bootstrap(self):
@@ -617,31 +677,40 @@ class Session:
     def graphql(self, op, body_obj, headers_template, referer_url, ale_token=None, timeout=20):
         parsed = urlparse(self.base_url)
         body = json.dumps(body_obj, separators=(",", ":")).encode()
-        headers = {}
+        tmpl = {}
         for k, v in (headers_template or {}).items():
             if k.lower() in HOP_HEADERS:
                 continue
-            if k.lower() in ("content-type", "referer", "origin", "accept-encoding",
-                             "x-netflix.request.id", "x-netflix.request.toplevel.uuid",
-                             "x-netflix.context.operation-name", "x-netflix.request.attempt",
-                             "x-netflix.request.originating.url", "x-netflix.context.ale.token"):
-                continue
-            headers[k] = v
-        headers.setdefault("User-Agent", UA)
-        headers.setdefault("Accept", "*/*")
-        headers.setdefault("Accept-Language", "en-US,en;q=0.9")
-        headers["Accept-Encoding"] = "gzip, deflate"
-        headers["Content-Type"] = "application/json"
-        headers["Origin"] = f"{parsed.scheme}://{parsed.netloc}"
-        headers["Referer"] = referer_url
-        headers["x-netflix.request.id"] = uuid.uuid4().hex
-        headers["x-netflix.request.toplevel.uuid"] = self.toplevel_uuid
-        headers["x-netflix.context.operation-name"] = op
-        headers["x-netflix.request.attempt"] = "1"
-        headers["x-netflix.request.originating.url"] = referer_url
-        if ale_token:
-            headers["x-netflix.context.ale.token"] = ale_token
-        headers["Content-Length"] = str(len(body))
+            tmpl[k.lower()] = v
+        merged = {
+            "user-agent": tmpl.get("user-agent", UA),
+            "accept": tmpl.get("accept", "*/*"),
+            "accept-language": tmpl.get("accept-language", "en-US,en;q=0.9"),
+            "accept-encoding": "gzip, deflate, br, zstd" if self.impersonate else "gzip, deflate",
+            "referer": referer_url,
+            "x-netflix.request.id": uuid.uuid4().hex,
+            "content-type": "application/json",
+            "x-netflix.context.ale.token": ale_token,
+            "x-netflix.context.app-version": tmpl.get("x-netflix.context.app-version", "vf16ba85d"),
+            "x-netflix.context.hawkins-version": tmpl.get("x-netflix.context.hawkins-version", "6.2.0"),
+            "x-netflix.context.locales": tmpl.get("x-netflix.context.locales", "en-id"),
+            "x-netflix.context.operation-name": op,
+            "x-netflix.context.ui-flavor": tmpl.get("x-netflix.context.ui-flavor", "akira"),
+            "x-netflix.request.clcs.bucket": tmpl.get("x-netflix.request.clcs.bucket", "high"),
+            "x-netflix.request.originating.url": referer_url,
+            "x-netflix.request.toplevel.uuid": self.toplevel_uuid,
+            "x-netflix.request.attempt": "1",
+            "x-netflix.request.client.context": tmpl.get("x-netflix.request.client.context", json.dumps({"appstate": "foreground"})),
+            "content-length": str(len(body)),
+            "origin": f"{parsed.scheme}://{parsed.netloc}",
+            "sec-gpc": "1",
+            "connection": "keep-alive",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+            "te": "trailers",
+        }
+        headers = {k: v for k, v in merged.items() if v is not None}
         url = self.base_url + "/graphql"
         return self.request_raw("POST", url, headers=headers, body=body, timeout=timeout)
 
@@ -814,6 +883,47 @@ class RecaptchaMinter:
         return arr[1]
 
 
+class CapsolverMinter:
+    """reCAPTCHA Enterprise token via CapSolver (env CAPSOLVER_API_KEY)."""
+
+    def __init__(self, page_url, timeout=120, api_key=None):
+        self.page_url = page_url
+        self.timeout = timeout
+        self.api_key = api_key or os.environ.get("CAPSOLVER_API_KEY")
+
+    def _post(self, path, payload):
+        import urllib.request
+        req = urllib.request.Request(
+            "https://api.capsolver.com/" + path,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
+    def mint(self, site_key):
+        if not self.api_key:
+            raise RuntimeError("CAPSOLVER_API_KEY env not set")
+        r = self._post("createTask", {"clientKey": self.api_key, "task": {
+            "type": "ReCaptchaV3EnterpriseTaskProxyLess",
+            "websiteURL": self.page_url,
+            "websiteKey": site_key,
+        }})
+        if r.get("errorId"):
+            raise RuntimeError(f"capsolver createTask failed: {r.get('errorCode')} {r.get('errorDescription')}")
+        tid = r.get("taskId")
+        deadline = time.time() + self.timeout
+        while time.time() < deadline:
+            time.sleep(2)
+            rr = self._post("getTaskResult", {"clientKey": self.api_key, "taskId": tid})
+            if rr.get("status") == "ready":
+                tok = (rr.get("solution") or {}).get("gRecaptchaResponse")
+                if tok:
+                    return tok
+            if rr.get("status") == "failed" or rr.get("errorId"):
+                raise RuntimeError(f"capsolver failed: {rr.get('errorCode')} {rr.get('errorDescription')}")
+        raise RuntimeError("capsolver timeout")
+
+
 class RecaptchaPool:
     """Token pool keyed by siteKey (FIFO list) or by HAR step index."""
 
@@ -983,7 +1093,7 @@ def cmd_live(log, args):
         return 2
     steps, entries = build_flow(log)
     base = args.base_url.rstrip("/")
-    session = Session(base_url=base, proxy=args.proxy)
+    session = Session(base_url=base, proxy=args.proxy, impersonate=getattr(args, "impersonate", None))
 
     if args.seed_har_cookies or args.no_bootstrap:
         session.seed_cookies_from_har(entries)
@@ -1866,18 +1976,26 @@ def cmd_run(log, args):
                            "expYr": args.card_exp_year, "cvv": args.card_cvv, "zip": args.card_zip}
         profile["name"] = args.name or profile["name"] or ""
 
-    session = Session(base_url=base, proxy=args.proxy)
+    session = Session(base_url=base, proxy=args.proxy, impersonate=getattr(args, "impersonate", None))
     if not (args.seed_har_cookies or args.no_bootstrap):
         if not session.bootstrap():
             return 2
     else:
         session.seed_cookies_from_har(entries)
 
-    minter = None if args.no_recaptcha_auto else RecaptchaMinter(origin=base, timeout=args.timeout, proxy=args.proxy)
+    provider = getattr(args, "recaptcha_provider", "off") or "off"
+    if args.send_recaptcha and provider == "off":
+        provider = "mint"
+    minter = None
+    if provider == "mint" and not args.no_recaptcha_auto:
+        minter = RecaptchaMinter(origin=base, timeout=args.timeout, proxy=args.proxy)
+    elif provider == "capsolver":
+        minter = CapsolverMinter(page_url=f"{base}/id-en/", timeout=args.timeout)
+    args.send_recaptcha = bool(minter)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     send = _make_send(session, templates, out_dir, args)
-    print(f"[rek] interactive screen-driven flow | base={base} | locale={locale}")
+    print(f"[rek] interactive screen-driven flow | base={base} | locale={locale} | recaptcha={provider if minter else 'off'}")
 
     # ---- MembershipStatus ----
     ms = templates.get("MembershipStatus")
@@ -1927,9 +2045,8 @@ def cmd_login(log, args):
     for s in steps:
         templates[s["operation"]] = s
     base = args.base_url.rstrip("/")
-    locale = "en-ID"
-
     cfg = load_config()
+    locale = args.locale or cfg.get("locale") or "en-ID"
     lcfg = cfg.get("login") if isinstance(cfg.get("login"), dict) else {}
     email = (args.email or lcfg.get("email") or cfg.get("username") or cfg.get("email"))
     if not email:
@@ -1946,18 +2063,26 @@ def cmd_login(log, args):
     print(f"[lok] account: {email}")
     profile = {"email": email, "password": password, "name": args.name, "card": None}
 
-    session = Session(base_url=base, proxy=args.proxy)
+    session = Session(base_url=base, proxy=args.proxy, impersonate=getattr(args, "impersonate", None))
     if not (args.seed_har_cookies or args.no_bootstrap):
         if not session.bootstrap():
             return 2
     else:
         session.seed_cookies_from_har(entries)
 
-    minter = None if args.no_recaptcha_auto else RecaptchaMinter(origin=base, timeout=args.timeout, proxy=args.proxy)
+    provider = getattr(args, "recaptcha_provider", "off") or "off"
+    if args.send_recaptcha and provider == "off":
+        provider = "mint"
+    minter = None
+    if provider == "mint" and not args.no_recaptcha_auto:
+        minter = RecaptchaMinter(origin=base, timeout=args.timeout, proxy=args.proxy)
+    elif provider == "capsolver":
+        minter = CapsolverMinter(page_url=f"{base}/id-en/login", timeout=args.timeout)
+    args.send_recaptcha = bool(minter)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     send = _make_send(session, templates, out_dir, args)
-    print(f"[lok] interactive login flow | base={base} | locale={locale}")
+    print(f"[lok] interactive login flow | base={base} | locale={locale} | recaptcha={provider if minter else 'off'}")
 
     ms = templates.get("MembershipStatus")
     if ms:
@@ -1966,6 +2091,7 @@ def cmd_login(log, args):
         print(f"[lok] MembershipStatus -> {st}")
 
     hv = json.loads(json.dumps(templates["CLCSHookV2"]["variables"]))
+    hv["locale"] = locale
     for param in hv.get("parameters", []):
         if param.get("name") == "flwssn":
             param.setdefault("value", {})["stringValue"] = session.cookies.get("flwssn", "")
@@ -2046,6 +2172,10 @@ def main(argv=None):
     p.add_argument("--base-url", default="https://www.netflix.com")
     p.add_argument("--proxy", default=os.environ.get("NETFLIX_PROXY"),
                    help="HTTP proxy URL (also read from NETFLIX_PROXY)")
+    p.add_argument("--impersonate", metavar="TARGET",
+                   help="use curl_cffi TLS/HTTP2 impersonation, e.g. firefox160, chrome136, safari184")
+    p.add_argument("--no-proxy", action="store_true", help="ignore config/env proxy (direct connection)")
+    p.add_argument("--locale", default=None, help="CLCS locale, e.g. en-ID / en-SG (default en-ID)")
     p.add_argument("--delay", type=float, default=1.0)
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--out", default="captures")
@@ -2081,18 +2211,26 @@ def main(argv=None):
     p.add_argument("--max-steps", type=int, default=40)
     p.add_argument("--send-recaptcha", action="store_true",
                    help="include minted reCAPTCHA tokens in screen updates (default: omit)")
+    p.add_argument("--recaptcha-provider", choices=["off", "mint", "capsolver"], default="off",
+                   help="token provider when sending recaptcha fields (mint=anchor/reload, capsolver=API)")
     args = p.parse_args(argv)
     cfg = load_config()
-    if not args.proxy and cfg.get("proxy"):
+    if args.no_proxy:
+        args.proxy = None
+    elif not args.proxy and cfg.get("proxy"):
         args.proxy = cfg["proxy"]
         p_host = parse_proxy(args.proxy)
         if p_host:
             print(f"[config] proxy -> {p_host['host']}:{p_host['port']}")
+    if args.proxy:
+        args.proxy = ensure_sticky_proxy(args.proxy)
     if args.timeout == 20.0 and cfg.get("timeout"):
         try:
             args.timeout = float(cfg["timeout"])
         except Exception:
             pass
+    if not args.impersonate and cfg.get("impersonate"):
+        args.impersonate = cfg["impersonate"]
     modes = ("run", "login", "plan", "dry", "live", "mint", "rek", "lok", "ark")
     if args.har in modes and args.mode == "run":
         args.mode = args.har

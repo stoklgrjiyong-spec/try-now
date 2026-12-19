@@ -81,11 +81,19 @@ Each live response returns a CLCS screen. The script:
 The default `id-en` flow and reCAPTCHA checks expect an Indonesian client IP.
 Proxy precedence: `--proxy` > `NETFLIX_PROXY` env > `config.json`
 (`{"proxy": "http://user:pass@host:port"}`, searched in CWD then script dir).
-`config.json` in this folder already contains the working Indonesian proxy.
+
+- DataImpulse rotating usernames are made **sticky per run** automatically
+  (`__sessid-<rand>` appended), because a rotating exit IP breaks the CLCS
+  session / ALE binding. `--no-proxy` forces a direct connection.
+- TLS/HTTP2 fingerprint: `config.json` sets `"impersonate": "firefox160"` so
+  requests go through `curl_cffi` with a real Firefox TLS fingerprint
+  (override with `--impersonate chrome136`, `safari184`, ...).
+- Locale: `--locale en-ID` (default) / `en-SG` (matched to egress region).
 
 ```bash
-python3 netflix_flow.py              # uses config.json proxy automatically
-python3 netflix_flow.py --proxy http://user:pass@host:port   # override
+python3 netflix_flow.py              # uses config.json proxy + firefox160 impersonation
+python3 netflix_flow.py login        # login -> /browse
+python3 netflix_flow.py --no-proxy   # direct (region mismatch may fail)
 ```
 
 Without an ID IP Netflix redirects to the SG flow (`identification` screen
