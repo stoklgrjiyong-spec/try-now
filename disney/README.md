@@ -60,9 +60,21 @@ python3 disney_flow.py import-har --har /disney/disneyplus.har
 
 Proxy: `--proxy` > `DISNEY_PROXY` env > `config.json` (`proxy`, DataImpulse;
 a `__sessid-<hex>` sticky session is appended per run so the whole flow exits
-through one Indonesian IP). `--no-proxy` for direct. reCAPTCHA: CapSolver
-(`CAPSOLVER_API_KEY` env / config / `/root/prime/.env`), bound to the same
-proxy IP; `--recaptcha-provider none` skips it.
+through one Indonesian IP). `--no-proxy` for direct.
+
+reCAPTCHA v3 Enterprise providers (`--recaptcha-provider`):
+- `anchor` — headless Google anchor -> reload mint (`enterprise/anchor` with
+  `co=base64(origin:443)` padded with `..`, grab `#recaptcha-token` + `_GRECAPTCHA`
+  cookie, POST `enterprise/reload` protobuf `f1=version f2=anchor f5=rand f6="q"
+  f8=action f14=sitekey f28=20000 f29=30000`, parse `["rresp", token]`).
+  No API key needed, token minted from the same proxy IP.
+- `capsolver` — `ReCaptchaV3EnterpriseTask` bound to the same proxy IP
+  (`CAPSOLVER_API_KEY` env / config / `/root/prime/.env`).
+- `none` — skip the `g-recaptcha-token` header.
+
+Both `anchor` and `capsolver` tokens are accepted by the GraphQL endpoints
+(OTP request returns `accepted=true`); password `login` still returns
+`LOGIN_OTP_VERIFICATION_REQUIRED` from Conan in both cases.
 
 ## Account found in the HAR
 

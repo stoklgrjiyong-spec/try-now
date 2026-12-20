@@ -541,11 +541,140 @@ def gql_call(client, base_headers, name, query, variables, extra=None):
     return r.status_code, j
 
 
+def _pb_varint(field, value):
+    out = bytearray([(field << 3) | 0])
+    v = int(value)
+    if v < 0:
+        v += 1 << 64
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_bytes(field, value):
+    if isinstance(value, str):
+        value = value.encode()
+    out = bytearray([(field << 3) | 2])
+    n = len(value)
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    out += value
+    return bytes(out)
+
+
+def _recaptcha_ver(client, site_key):
+    """Read the recaptcha__en.js release version from enterprise.js."""
+    try:
+        r = client.get("https://www.google.com/recaptcha/enterprise.js?render=" + site_key,
+                       headers={"User-Agent": UA, "Accept": "*/*",
+                                "Referer": "https://login.disney.com/",
+                                "Accept-Language": "en-US,en;q=0.9"}, timeout=30)
+        m = re.search(r"releases/([^/]+)/recaptcha__en\.js", r.text or "")
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "HzvUlBBhftrPtgXS-eyBM8Au"
+
+
+def anchor_mint(client, action="login", origin="https://login.disney.com",
+                site_key=RECAPTCHA_SITE_KEY):
+    """Headless reCAPTCHA Enterprise mint via anchor -> reload (no CapSolver).
+
+    anchor GET  -> recaptcha-token input + _GRECAPTCHA cookie
+    reload POST -> protobuf {f1:ver, f2:anchor_token, f5:rand, f6:"q", f8:action,
+                             f14:site_key, f28:20000, f29:30000}
+    returns the rresp token (same string the browser puts in g-recaptcha-token).
+    """
+    ver = _recaptcha_ver(client, site_key)
+    pu = urllib.parse.urlparse(origin)
+    origin_port = "%s://%s:%s" % (pu.scheme, pu.hostname, pu.port or (443 if pu.scheme == "https" else 80))
+    co = base64.b64encode(origin_port.encode()).decode().replace("=", ".")
+    cb = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(12))
+    anchor_url = (
+        "https://www.google.com/recaptcha/enterprise/anchor"
+        "?ar=1&k=%s&co=%s&hl=en&v=%s&size=invisible&anchor-ms=20000&execute-ms=30000"
+        "&ovv=CADq00gF&cb=%s" % (site_key, co, ver, cb)
+    )
+    h = {
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Storage-Access": "none",
+        "Sec-GPC": "1",
+        "Referer": origin.rstrip("/") + "/",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "iframe",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "cross-site",
+        "Priority": "u=4",
+    }
+    r = client.get(anchor_url, headers=h, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError("recaptcha anchor failed: HTTP %s" % r.status_code)
+    m = re.search(r'id="recaptcha-token" value="([^"]+)"', r.text or "")
+    if not m:
+        raise RuntimeError("recaptcha anchor: recaptcha-token input not found")
+    anchor_tok = m.group(1)
+    body = (
+        _pb_bytes(1, ver)
+        + _pb_bytes(2, anchor_tok)
+        + _pb_bytes(5, str(secrets.randbelow(2 ** 31) - 2 ** 30))
+        + _pb_bytes(6, "q")
+        + _pb_bytes(8, action)
+        + _pb_bytes(14, site_key)
+        + _pb_varint(28, 20000)
+        + _pb_varint(29, 30000)
+    )
+    rh = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Content-Type": "application/x-protobuffer",
+        "Origin": "https://www.google.com",
+        "Referer": anchor_url,
+        "Sec-GPC": "1",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    r = client.request("POST", "https://www.google.com/recaptcha/enterprise/reload?k=" + site_key,
+                       headers=rh, data=body, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError("recaptcha reload failed: HTTP %s" % r.status_code)
+    text = r.text or ""
+    if text.startswith(")]}'"):
+        text = text.split("\n", 1)[1] if "\n" in text else text[4:]
+    try:
+        arr = json.loads(text)
+    except Exception:
+        raise RuntimeError("recaptcha reload: bad JSON %s" % text[:160])
+    if not isinstance(arr, list) or len(arr) < 2 or arr[0] != "rresp" or not isinstance(arr[1], str):
+        raise RuntimeError("recaptcha reload: unexpected response %s" % str(arr)[:200])
+    if len(arr[1]) < 100:
+        raise RuntimeError("recaptcha reload: short token (%d)" % len(arr[1]))
+    return arr[1]
+
+
 def recaptcha_token(client, provider, action):
     if provider == "none":
         return None
     if provider == "capsolver":
         return client.mint_recaptcha(action)
+    if provider == "anchor":
+        return anchor_mint(client, action)
     raise RuntimeError("unknown recaptcha provider: %s" % provider)
 
 
@@ -1050,8 +1179,8 @@ def main(argv=None):
     ap.add_argument("--impersonate")
     ap.add_argument("--locale")
     ap.add_argument("--timeout", type=int)
-    ap.add_argument("--recaptcha-provider", choices=["capsolver", "none"],
-                    help="reCAPTCHA v3 Enterprise provider (default: config or capsolver)")
+    ap.add_argument("--recaptcha-provider", choices=["capsolver", "anchor", "none"],
+                    help="reCAPTCHA v3 Enterprise provider: anchor (headless anchor->reload), capsolver, none (default: config or capsolver)")
     ap.add_argument("--otp-code", help="OTP code for LOGIN_OTP_VERIFICATION_REQUIRED")
     ap.add_argument("--device-id", help="device to remove (mode remove)")
     ap.add_argument("--json", action="store_true", help="raw JSON output (mode devices)")
