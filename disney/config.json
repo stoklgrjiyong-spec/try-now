@@ -1,0 +1,9 @@
+{
+  "email": "goes@xliesm.com",
+  "password": "semutkecil@",
+  "proxy": "http://e9c1f37ce032e0ff906f__cr.id:f48c8c87322d90ea@gw.dataimpulse.com:823",
+  "timeout": 30,
+  "impersonate": "firefox160",
+  "locale": "en-UK",
+  "recaptcha_provider": "capsolver"
+}
