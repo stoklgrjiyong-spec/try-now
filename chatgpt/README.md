@@ -76,7 +76,8 @@ python3 chatgpt_flow.py session
 
 Flags (`--email`, `--otp`, `--name`, `--birthday`, `--proxy`, `--no-proxy`) are
 optional for scripting; with no flags the script is fully interactive and
-Enter keeps the `config.json` defaults.
+Enter keeps the defaults: name and birthday are **random 19+** (birthday within
+19–35 years old, validated >= 19), or `config.json` values if set.
 
 `config.json` supplies defaults for `email` / `name` / `birthday` / `proxy`
 (`--proxy`, `--no-proxy` override; `CHATGPT_PROXY` env is honoured).

@@ -44,10 +44,12 @@ import argparse
 import getpass
 import json
 import os
+import random
 import re
 import sys
 import time
 import uuid
+from datetime import date, timedelta
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_HAR = os.path.join(SCRIPT_DIR, "chatgptregis.har")
@@ -285,6 +287,45 @@ def _prompt_birthday(default):
         print("  format must be YYYY-MM-DD")
 
 
+# --- random 19+ identity (name + birthday) ---------------------------------
+
+FIRST_NAMES = [
+    "Aiden", "Lucas", "Ethan", "Noah", "Liam", "Mason", "Logan", "Caleb", "Owen", "Wyatt",
+    "Hannah", "Chloe", "Emma", "Olivia", "Avery", "Mia", "Ella", "Grace", "Lily", "Zoe",
+    "Daniel", "Marcus", "Nathan", "Ryan", "Tyler", "Brandon", "Kevin", "Jason", "Eric", "Adam",
+    "Sarah", "Emily", "Megan", "Rachel", "Lauren", "Ashley", "Natalie", "Brooke", "Claire", "Paige",
+    "Ethan", "Dylan", "Cole", "Blake", "Grant", "Spencer", "Trevor", "Derek", "Shane", "Cody",
+]
+LAST_NAMES = [
+    "Carter", "Hayes", "Brooks", "Reed", "Foster", "Sullivan", "Parker", "Bennett", "Collins", "Murphy",
+    "Rivera", "Morales", "Nguyen", "Patel", "Kim", "Chen", "Walsh", "Brennan", "Doyle", "Fischer",
+    "Lambert", "Holloway", "Sanders", "Watson", "Pierce", "Douglas", "Graham", "Hawkins", "Porter", "Vaughn",
+    "Bishop", "Mercer", "Callahan", "Donovan", "Kessler", "McKenzie", "Reyes", "Santos", "Tran", "Vargas",
+]
+
+
+def random_name():
+    """Random full name (first + last)."""
+    return "%s %s" % (random.choice(FIRST_NAMES), random.choice(LAST_NAMES))
+
+
+def random_birthday(min_age=19, max_age=35):
+    """Random birthday (YYYY-MM-DD) for an adult >= min_age (default 19+)."""
+    today = date.today()
+    latest = today.replace(year=today.year - min_age)          # newest allowed (just turned min_age)
+    earliest = today.replace(year=today.year - max_age)        # oldest allowed
+    span = (latest - earliest).days
+    d = earliest + timedelta(days=random.randint(0, max(0, span)))
+    return d.strftime("%Y-%m-%d")
+
+
+def age_of(birthday, today=None):
+    """Age in full years for a YYYY-MM-DD birthday."""
+    b = date.fromisoformat(birthday)
+    today = today or date.today()
+    return today.year - b.year - ((today.month, today.day) < (b.month, b.day))
+
+
 def save_session(path, client, account):
     obj = {"saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "account": account, "cookies": client.cookies()}
@@ -327,9 +368,15 @@ def _auth_chain(client, email, name=None, birthday=None, otp=None, create=True):
 
     if create:
         if not name:
-            name = _ask("Full name", "Markus Jhawn")
+            name = _ask("Full name", random_name())
         if not birthday:
-            birthday = _prompt_birthday("2002-12-21")
+            birthday = _prompt_birthday(random_birthday(19, 35))
+        # enforce 19+ even if a birthday came from config/flags
+        while birthday and age_of(birthday) < 19:
+            print("[age] birthday %s is under 19; generating a random 19+ birthday" % birthday)
+            birthday = random_birthday(19, 35)
+            if not sys.stdin.isatty():
+                break
         client.open_page(cont2)
         created = client.create_account(name, birthday, ap3)
         cont3 = created.get("continue_url") or ""
