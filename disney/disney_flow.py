@@ -2,7 +2,7 @@
 """
 disney_flow.py — Disney+ login + device-management driver (from disneyplus.har)
 
-Flow rebuilt from /disney/disneyplus.har (Firefox capture of the full login +
+Flow rebuilt from /root/disney/disneyplus.har (Firefox capture of the full login +
 identity flow on login.disney.com / disney.api.edge.bamgrid.com):
 
   authorize (PKCE) -> interaction page
@@ -38,7 +38,7 @@ Examples:
   python3 disney_flow.py refresh
   python3 disney_flow.py devices --json
   python3 disney_flow.py remove --device-id 61b870e4-5150-4eac-92a1-46d12a26262e
-  python3 disney_flow.py import-har --har /disney/disneyplus.har
+  python3 disney_flow.py import-har --har /root/disney/disneyplus.har
 """
 
 import argparse
@@ -73,7 +73,7 @@ BAM_PUBLIC_GQL = BAM_BASE + "/v1/public/graphql"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG = os.path.join(SCRIPT_DIR, "config.json")
 DEFAULT_SESSION = os.path.join(SCRIPT_DIR, "session.json")
-DEFAULT_HAR = "/disney/disneyplus.har"
+DEFAULT_HAR = "/root/disney/disneyplus.har"
 
 # --------------------------------------------------------------------------- queries
 

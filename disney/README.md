@@ -37,7 +37,7 @@ and drives it headlessly with `curl_cffi` (Firefox TLS/HTTP2 impersonation).
 ## Usage
 
 ```bash
-cd /disney
+cd /root/disney
 
 # default: use saved session (refresh if needed) -> device management
 python3 disney_flow.py
@@ -55,7 +55,7 @@ python3 disney_flow.py devices --json
 python3 disney_flow.py remove --device-id <deviceId>
 
 # seed config.json + session.json from the HAR (account + latest token response)
-python3 disney_flow.py import-har --har /disney/disneyplus.har
+python3 disney_flow.py import-har --har /root/disney/disneyplus.har
 ```
 
 Proxy: `--proxy` > `DISNEY_PROXY` env > `config.json` (`proxy`, DataImpulse;
