@@ -471,8 +471,8 @@ def main(argv=None):
     try:
         if args.mode == "register":
             do_register(client, email=args.email or cfg.get("email"),
-                        name=args.name or cfg.get("name"),
-                        birthday=args.birthday or cfg.get("birthday"),
+                        name=args.name,
+                        birthday=args.birthday,
                         otp=args.otp)
         else:
             do_login(client, email=args.email or cfg.get("email"), otp=args.otp)

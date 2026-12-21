@@ -79,7 +79,8 @@ optional for scripting; with no flags the script is fully interactive and
 Enter keeps the defaults: name and birthday are **random 19+** (birthday within
 19–35 years old, validated >= 19), or `config.json` values if set.
 
-`config.json` supplies defaults for `email` / `name` / `birthday` / `proxy`
+`config.json` supplies defaults for `email` / `proxy` (name and birthday are
+random 19+ at prompt time unless `--name` / `--birthday` are passed)
 (`--proxy`, `--no-proxy` override; `CHATGPT_PROXY` env is honoured). The
 configured DataImpulse proxy is pinned per run (`__sessid-<hex>`) so the exit
 IP stays constant.
