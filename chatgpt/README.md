@@ -1,0 +1,82 @@
+# chatgpt — ChatGPT signup / login over plain HTTP
+
+`chatgpt_flow.py` rebuilds the 2026 chatgpt.com web signup from
+`chatgptregis.har` (94 MB Chrome HAR, 754 entries, page `chatgpt.com/` →
+`chatgpt.com/auth/login_with` → `auth.openai.com` → `chatgpt.com/api/auth/callback/openai`
+→ `chatgpt.com`) and drives it with `curl_cffi` — no browser.
+
+## Files
+
+| Path | What |
+|---|---|
+| `chatgptregis.har` | source capture (signup of `stesney.bahmer27@solvedti.online`) |
+| `chatgpt_flow.py` | HTTP driver: `register`, `login`, `session` |
+| `config.json` | defaults (email, name, birthday, optional proxy) |
+| `session.json` | saved cookies + account after a successful signup |
+
+## Flow rebuilt from the HAR
+
+```
+GET  https://chatgpt.com/                                   -> cookies oai-did, __cf_bm, ...
+GET  https://chatgpt.com/api/auth/csrf                     -> {"csrfToken": ...}
+POST https://chatgpt.com/api/auth/signin/openai?prompt=login&screen_hint=signup
+       &login_hint=<email>&auth_session_logging_id=<uuid>  (form: callbackUrl, csrfToken, json=true)
+     -> {"url": "https://auth.openai.com/oauth/authorize?client_id=app_X8zY6vW2pQ9tR3dE7nK1jL5gH..."}
+GET  <authorize URL>   (navigation headers!)               -> 302 /email-verification?auth_page=<P1>
+GET  <continue_url>                                        (auth session cookies)
+POST https://auth.openai.com/api/accounts/passwordless/send-otp
+     headers: openai-auth-page: <P1>
+     -> {"continue_url": ".../email-verification?auth_page=<P2>", "page": {"type": "email_otp_verification"}}
+  (6-digit OTP emailed to <email>)
+GET  <P2 continue_url>
+POST https://auth.openai.com/api/accounts/email-otp/validate  {"code": "123456"}
+     headers: openai-auth-page: <P2>
+     -> {"continue_url": ".../about-you?auth_page=<P3>", "page": {"type": "about_you"}}
+GET  <P3 continue_url>
+POST https://auth.openai.com/api/accounts/create_account  {"name": "...", "birthdate": "YYYY-MM-DD"}
+     headers: openai-auth-page: <P3>
+     -> {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ac.1....&state=..."}
+GET  <callback URL>                                        -> 302 to https://chatgpt.com/ (session cookies)
+GET  https://chatgpt.com/backend-api/me                    -> user JSON {"id":"user-...","email":"...",...}
+```
+
+### Notes from live probing
+
+- The OAuth `authorize` GET must look like a **document navigation**
+  (`sec-fetch-dest: document`, `sec-fetch-mode: navigate`, `sec-fetch-site: cross-site`);
+  otherwise auth.openai.com returns a JSON `continue_url` body instead of a 302.
+- The sentinel (`OpenAI-Sentinel-Token` / `sentinel/req`) is **not required**
+  on the auth API calls in the 2026 flow: `send-otp` and
+  `email-otp/validate` answer normally without it (verified live). No static
+  `p` payload is used. A wrong OTP answers
+  `401 {"code": "wrong_email_otp_code"}`.
+- The OTP is delivered **by email**. `solvedti.online` does not resolve publicly,
+  so the mail must be read by the user (or a catch-all mailbox you control).
+  `--otp` passes the code non-interactively.
+- `create_account` before OTP validation answers
+  `400 {"code": "invalid_auth_step"}`.
+- `login` reuses the same passwordless email-OTP chain (`screen_hint=signup` is
+  what the HAR showed); after OTP validation an existing account goes straight
+  to the callback, while a new email continues to `/about-you`.
+
+## Usage
+
+```bash
+cd /root/chatgpt
+
+# interactive (default): prompts email -> sends OTP -> prompts OTP -> name -> birthday
+python3 chatgpt_flow.py
+
+# same for an existing account (email -> OTP -> session)
+python3 chatgpt_flow.py login
+
+# verify the saved session
+python3 chatgpt_flow.py session
+```
+
+Flags (`--email`, `--otp`, `--name`, `--birthday`, `--proxy`, `--no-proxy`) are
+optional for scripting; with no flags the script is fully interactive and
+Enter keeps the `config.json` defaults.
+
+`config.json` supplies defaults for `email` / `name` / `birthday` / `proxy`
+(`--proxy`, `--no-proxy` override; `CHATGPT_PROXY` env is honoured).
