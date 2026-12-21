@@ -61,10 +61,22 @@ CHATGPT = "https://chatgpt.com"
 AUTH = "https://auth.openai.com"
 SENTINEL = "https://sentinel.openai.com"
 
-# The 2026 web flow does not require the sentinel token on the auth API calls
-# (verified live: send-otp and email-otp/validate both answer normally without
-# the OpenAI-Sentinel-Token header), so no static "p" blob is needed.
 SENTINEL_FLOW = "authorize_continue"
+SENTINEL_FRAME = SENTINEL + "/backend-api/sentinel/frame.html?sv=20261031bd56"
+
+# Sentinel "p" payload captured in the HAR for flow=authorize_continue. The
+# sentinel endpoint accepts it and returns a fresh token; the same value goes
+# into the OpenAI-Sentinel-Token header (JSON {"p","t","c","id","flow"}),
+# matching the shape the web client sends (see HAR #418/#450/#485).
+SENTINEL_P = (
+    "gAAAAACWzI3MzAsIk1vbiBEZWMgMjEgMjAyNiAxNDo1MzoyNSBHTVQrMDcwMCAoV2VzdGVybiBJbmRvbmVzaWEg"
+    "VGltZSkiLDQzOTU2MzA1OTIsMjMsIk1vemlsbGEvNS4wIChYMTE7IExpbnV4IHg4Nl82NCkgQXBwbGVXZWJL"
+    "aXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzE1OS4wLjAuMCBTYWZhcmkvNTM3LjM2IiwiaHR0"
+    "cHM6Ly9zZW50aW5lbC5vcGVuYWkuY29tL3NlbnRpbmVsLzIwMjYxMDMxYmQ1Ni9zZGsuanMiLG51bGwsImVuLVVT"
+    "IiwiZW4tVVMiLDUsImNsaXBib2FyZOKIkltvYmplY3QgQ2xpcGJvYXJkXSIsImxvY2F0aW9uIiwic3RhdHVzIiwx"
+    "OTI5LCI0NDI5OTY1ZS1iZDRkLTQyYTgtODI5Zi1mNzdiM2RiZjVlNjEiLCJhdXRoX3BhZ2UiLDE2LDE3OTc4Mzk2"
+    "MDM2MDMuNywwLDAsMCwwLDAsMCwwXQ==~S"
+)
 
 
 def ensure_sticky_proxy(proxy):
@@ -215,8 +227,29 @@ class ChatGPTClient:
         print("[auth] GET %s -> %s (%dB)" % (url.split("?")[0], r.status_code, len(r.text or "")))
         return r
 
+    def sentinel_token(self, flow=SENTINEL_FLOW):
+        """POST sentinel/req (p, id=oai-did, flow) -> token string (HAR #415)."""
+        body = {"p": SENTINEL_P, "id": self.oai_did or str(uuid.uuid4()), "flow": flow}
+        r = self.post(SENTINEL + "/backend-api/sentinel/req", headers=self._headers(
+            {"Content-Type": "text/plain;charset=UTF-8"}, origin=SENTINEL, referer=SENTINEL_FRAME),
+            data=json.dumps(body))
+        try:
+            tok = r.json().get("token")
+        except Exception:
+            tok = None
+        if not tok:
+            raise AuthError("sentinel token failed: %s %s" % (r.status_code, r.text[:200]))
+        print("[sentinel] token ok (%d chars)" % len(tok))
+        return tok
+
+    def _sentinel_headers(self, auth_page, flow=SENTINEL_FLOW):
+        """HAR-shaped OpenAI-Sentinel-Token header + openai-auth-page."""
+        tok = self.sentinel_token(flow)
+        hdr = {"p": SENTINEL_P, "t": "", "c": tok, "id": self.oai_did or "", "flow": flow}
+        return {"openai-auth-page": auth_page, "OpenAI-Sentinel-Token": json.dumps(hdr)}
+
     def send_otp(self, auth_page):
-        hdr = self._headers({"openai-auth-page": auth_page}, origin=AUTH, referer=AUTH + "/")
+        hdr = self._headers(self._sentinel_headers(auth_page), origin=AUTH, referer=AUTH + "/")
         r = self.post(AUTH + "/api/accounts/passwordless/send-otp", headers=hdr, json_body={})
         if r.status_code != 200:
             raise AuthError("send-otp failed: %s %s" % (r.status_code, r.text[:300]))
@@ -225,7 +258,7 @@ class ChatGPTClient:
         return j
 
     def validate_otp(self, code, auth_page):
-        hdr = self._headers({"openai-auth-page": auth_page}, origin=AUTH, referer=AUTH + "/",
+        hdr = self._headers(self._sentinel_headers(auth_page), origin=AUTH, referer=AUTH + "/",
                             content_type="application/json")
         r = self.post(AUTH + "/api/accounts/email-otp/validate", headers=hdr, json_body={"code": code})
         if r.status_code != 200:
@@ -235,7 +268,7 @@ class ChatGPTClient:
         return j
 
     def create_account(self, name, birthdate, auth_page):
-        hdr = self._headers({"openai-auth-page": auth_page}, origin=AUTH, referer=AUTH + "/",
+        hdr = self._headers(self._sentinel_headers(auth_page), origin=AUTH, referer=AUTH + "/",
                             content_type="application/json")
         r = self.post(AUTH + "/api/accounts/create_account", headers=hdr,
                       json_body={"name": name, "birthdate": birthdate})

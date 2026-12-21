@@ -45,11 +45,13 @@ GET  https://chatgpt.com/backend-api/me                    -> user JSON {"id":"u
 - The OAuth `authorize` GET must look like a **document navigation**
   (`sec-fetch-dest: document`, `sec-fetch-mode: navigate`, `sec-fetch-site: cross-site`);
   otherwise auth.openai.com returns a JSON `continue_url` body instead of a 302.
-- The sentinel (`OpenAI-Sentinel-Token` / `sentinel/req`) is **not required**
-  on the auth API calls in the 2026 flow: `send-otp` and
-  `email-otp/validate` answer normally without it (verified live). No static
-  `p` payload is used. A wrong OTP answers
-  `401 {"code": "wrong_email_otp_code"}`.
+- The auth calls (`send-otp`, `email-otp/validate`, `create_account`) carry the
+  HAR-shaped `OpenAI-Sentinel-Token: {"p","t","c","id","flow"}` header, where
+  `c` is a fresh token from `POST sentinel.openai.com/backend-api/sentinel/req`
+  (`{"p": <captured sdk payload>, "id": oai-did, "flow": "authorize_continue"}`),
+  plus `openai-auth-page`. The server answers normally even without it
+  (verified live), so it is sent to match the browser capture. A wrong OTP
+  answers `401 {"code": "wrong_email_otp_code"}`.
 - The OTP is delivered **by email**. `solvedti.online` does not resolve publicly,
   so the mail must be read by the user (or a catch-all mailbox you control).
   `--otp` passes the code non-interactively.
