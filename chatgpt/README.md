@@ -37,7 +37,9 @@ POST https://auth.openai.com/api/accounts/create_account  {"name": "...", "birth
      headers: openai-auth-page: <P3>
      -> {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ac.1....&state=..."}
 GET  <callback URL>                                        -> 302 to https://chatgpt.com/ (session cookies)
-GET  https://chatgpt.com/backend-api/me                    -> user JSON {"id":"user-...","email":"...",...}
+GET  https://chatgpt.com/api/auth/session                  -> accessToken + account.id + user{email,name}
+GET  https://chatgpt.com/backend-api/me   (Authorization: Bearer <accessToken>, chatgpt-account-id)
+     -> user JSON {"id":"user-...","email":"...",...}  (without Bearer: anonymous ua-... stub)
 ```
 
 ### Notes from live probing
@@ -55,6 +57,9 @@ GET  https://chatgpt.com/backend-api/me                    -> user JSON {"id":"u
 - The OTP is delivered **by email**. `solvedti.online` does not resolve publicly,
   so the mail must be read by the user (or a catch-all mailbox you control).
   `--otp` passes the code non-interactively.
+- `/backend-api/me` needs `Authorization: Bearer <accessToken>` (from
+  `/api/auth/session`) + `chatgpt-account-id`; without it the API returns an
+  anonymous `ua-...` stub with empty email/name.
 - `create_account` before OTP validation answers
   `400 {"code": "invalid_auth_step"}`.
 - `login` reuses the same passwordless email-OTP chain (`screen_hint=signup` is
