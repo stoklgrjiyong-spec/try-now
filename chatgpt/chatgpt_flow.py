@@ -320,9 +320,24 @@ LAST_NAMES = [
 ]
 
 
+def normalize_username(s):
+    """lowercase, strip everything that is not a-z (spaces, digits, dots, etc.)."""
+    return re.sub(r"[^a-z]", "", (s or "").lower())
+
+
 def random_name():
-    """Random full name (first + last)."""
+    """Random full name (first + last), e.g. 'Emily Collins'."""
     return "%s %s" % (random.choice(FIRST_NAMES), random.choice(LAST_NAMES))
+
+
+def random_username():
+    """Random lowercase username (a-z only), e.g. 'emilycollins'."""
+    return normalize_username(random_name())
+
+
+def email_to_username(email):
+    """Derive a username from an email local part: 'a.b23@x' -> 'ab'."""
+    return normalize_username((email or "").split("@")[0])
 
 
 def random_birthday(min_age=19, max_age=35):
@@ -385,6 +400,10 @@ def _auth_chain(client, email, name=None, birthday=None, otp=None, create=True):
     if create:
         if not name:
             name = _ask("Full name", random_name())
+            name = name.strip() or random_name()
+        uname = normalize_username(name)
+        if uname:
+            print("[account] username: %s" % uname)
         if not birthday:
             birthday = _prompt_birthday(random_birthday(19, 35))
         # enforce 19+ even if a birthday came from config/flags
