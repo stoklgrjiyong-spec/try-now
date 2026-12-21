@@ -44,6 +44,7 @@ import argparse
 import getpass
 import json
 import os
+import secrets
 import random
 import re
 import sys
@@ -64,6 +65,21 @@ SENTINEL = "https://sentinel.openai.com"
 # (verified live: send-otp and email-otp/validate both answer normally without
 # the OpenAI-Sentinel-Token header), so no static "p" blob is needed.
 SENTINEL_FLOW = "authorize_continue"
+
+
+def ensure_sticky_proxy(proxy):
+    """DataImpulse rotating usernames: pin one exit IP per run (__sessid-<hex>)."""
+    if not proxy:
+        return proxy
+    import urllib.parse
+    p = urllib.parse.urlparse(proxy if "://" in proxy else "http://" + proxy)
+    host = p.hostname or ""
+    user = p.username or ""
+    if "dataimpulse" not in host or "sessid" in user:
+        return proxy
+    user2 = "%s__sessid-%s" % (user, secrets.token_hex(4))
+    auth = "%s:%s" % (user2, p.password) if p.password is not None else user2
+    return "%s://%s@%s:%s" % (p.scheme, auth, host, p.port or 823)
 
 
 class AuthError(RuntimeError):
@@ -450,7 +466,7 @@ def main(argv=None):
             cfg = json.load(open(DEFAULT_CONFIG))
         except Exception:
             cfg = {}
-    proxy = None if args.no_proxy else (args.proxy or os.environ.get("CHATGPT_PROXY") or cfg.get("proxy"))
+    proxy = None if args.no_proxy else ensure_sticky_proxy(args.proxy or os.environ.get("CHATGPT_PROXY") or cfg.get("proxy"))
     client = ChatGPTClient(impersonate=args.impersonate, proxy=proxy, timeout=args.timeout)
     try:
         if args.mode == "register":

@@ -80,4 +80,16 @@ Enter keeps the defaults: name and birthday are **random 19+** (birthday within
 19–35 years old, validated >= 19), or `config.json` values if set.
 
 `config.json` supplies defaults for `email` / `name` / `birthday` / `proxy`
-(`--proxy`, `--no-proxy` override; `CHATGPT_PROXY` env is honoured).
+(`--proxy`, `--no-proxy` override; `CHATGPT_PROXY` env is honoured). The
+configured DataImpulse proxy is pinned per run (`__sessid-<hex>`) so the exit
+IP stays constant.
+
+## Registration disallowed
+
+`create_account` can answer
+`400 {"code": "registration_disallowed"}` ("Sorry, we cannot create your account
+with the given information."). Live probing: the direct egress (country hint
+`SG`) got it, while the HAR capture and the DataImpulse proxy exit show
+`country_code_hint: "ID"` — the configured proxy restores the ID egress the
+original signup used. `device_key_assertion` is optional in the `/about-you`
+schema (the HAR's `create_account` body was only `{"name","birthdate"}`).
