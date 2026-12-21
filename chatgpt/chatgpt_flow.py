@@ -283,9 +283,23 @@ class ChatGPTClient:
         print("[session] callback -> %s (%dB)" % (r.status_code, len(r.text or "")))
         return r
 
-    def me(self):
-        r = self.get(CHATGPT + "/backend-api/me", headers=self._headers(
-            {"oai-device-id": self.oai_did or "", "oai-language": "en"}, referer=CHATGPT + "/"))
+    def auth_session(self):
+        """/api/auth/session -> {accessToken, account:{id,...}, user:{...}}."""
+        r = self.get(CHATGPT + "/api/auth/session", headers=self._headers(referer=CHATGPT + "/"))
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, {}
+
+    def me(self, access_token=None, account_id=None):
+        """GET /backend-api/me. Needs Authorization: Bearer <accessToken> from
+        /api/auth/session (without it the server answers an anonymous ua-... stub)."""
+        h = {"oai-device-id": self.oai_did or "", "oai-language": "en"}
+        if account_id:
+            h["chatgpt-account-id"] = account_id
+        if access_token:
+            h["Authorization"] = "Bearer " + access_token
+        r = self.get(CHATGPT + "/backend-api/me", headers=self._headers(h, referer=CHATGPT + "/"))
         try:
             return r.status_code, r.json()
         except Exception:
@@ -456,10 +470,16 @@ def _auth_chain(client, email, name=None, birthday=None, otp=None, create=True):
         if cont2:
             client.follow_callback(cont2)
 
-    st, who = client.me()
+    sst, sess = client.auth_session()
+    acc = (sess.get("account") or {}) if isinstance(sess, dict) else {}
+    usr = (sess.get("user") or {}) if isinstance(sess, dict) else {}
+    st, who = client.me(access_token=sess.get("accessToken") if isinstance(sess, dict) else None,
+                        account_id=acc.get("id"))
+    print("[session] /api/auth/session -> %s | user=%s account=%s" % (sst, usr.get("email"), acc.get("id")))
     print("[session] /backend-api/me -> %s %s" % (st, json.dumps(who)[:200]))
     account = {"email": email, "name": name, "birthday": birthday,
-               "user": who if isinstance(who, dict) else {}}
+               "user": who if isinstance(who, dict) else {},
+               "account_id": acc.get("id"), "user_id": usr.get("id")}
     save_session(DEFAULT_SESSION, client, account)
     return account
 
@@ -485,10 +505,14 @@ def do_session():
         except Exception:
             pass
     client.oai_did = next((c["value"] for c in sess.get("cookies") or [] if c["name"] == "oai-did"), None)
-    st, who = client.me()
+    sst, j = client.auth_session()
+    acc = (j.get("account") or {}) if isinstance(j, dict) else {}
+    st, who = client.me(access_token=j.get("accessToken") if isinstance(j, dict) else None,
+                        account_id=acc.get("id"))
     print(json.dumps({"saved_at": sess.get("saved_at"), "account": sess.get("account"),
-                      "me_http": st, "me": who}, indent=2))
-    return 0 if st == 200 else 1
+                      "session_http": sst, "user": (j.get("user") if isinstance(j, dict) else None),
+                      "account_id": acc.get("id"), "me_http": st, "me": who}, indent=2))
+    return 0 if (st == 200 and (who.get("email") if isinstance(who, dict) else None)) else 1
 
 
 # --------------------------------------------------------------------------- main
