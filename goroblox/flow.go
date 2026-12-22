@@ -86,6 +86,12 @@ func isRetryableSessionErr(err error) bool {
 // retries: with a rotating proxy every attempt moves to a fresh sticky exit IP; on a
 // direct connection it retries the same IP with a fresh session.
 func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
+	log.Info().
+		Bool("auto_px", opts.AutoPX).
+		Bool("has_proxy", strings.TrimSpace(proxy) != "").
+		Int("count", 1).
+		Msg("[Roblox] Register request")
+
 	maxAttempts := 6
 	if opts.AutoPX == false || strings.TrimSpace(opts.PXCookies) != "" || strings.TrimSpace(opts.RedemptionToken) != "" {
 		maxAttempts = 1
@@ -123,7 +129,10 @@ func registerOnce(proxy string, opts RegisterOptions) (*AccountResult, error) {
 	}
 	birthday := NormalizeBirthday(opts.Birthday)
 
-	// Match roblox_flow.py order: refresh PX sensor before bootstrap()
+	// Pre-warm the PX sensor before bootstrap(), like roblox_flow.py main().
+	// Unlike the Python client (which injects sensor cookies before the first
+	// request and keeps them across bootstrap), the Go port refreshes again
+	// right before /v2/captcha; that second sensor run is what PX scores.
 	if opts.AutoPX && !client.HasPXCookies() && strings.TrimSpace(opts.RedemptionToken) == "" {
 		if _, pxErr := client.RefreshPXSensor(nil); pxErr != nil {
 			log.Warn().Err(pxErr).Msg("[Roblox] Initial PX sensor pre-warm failed")
