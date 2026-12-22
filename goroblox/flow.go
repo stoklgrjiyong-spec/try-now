@@ -81,10 +81,11 @@ func isRetryableSessionErr(err error) bool {
 
 // Register executes the pure-HTTP Roblox signup flow with up to 6 session/IP rotations.
 //
-// Each attempt makes at most 2 sensor runs (one before /v2/captcha and one after a
-// block); PX scores the egress IP, so the main lever is rotating to a fresh sticky
-// proxy IP on PXBlocked / 404. Direct connections retry the same IP with a fresh
-// session (rarely helps, harmless).
+// Each attempt runs the PX sensor once BEFORE bootstrap() (the cookies are
+// session-bound; a sensor run after bootstrap() gets blocked every time), then
+// one /v2/captcha call. On PXBlocked / 404 the attempt is abandoned and Register
+// rotates to a fresh sticky proxy IP. Direct connections retry the same IP with
+// a fresh session (rarely helps, harmless).
 func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
 	log.Info().
 		Bool("auto_px", opts.AutoPX).
@@ -133,6 +134,15 @@ func registerOnce(proxy string, opts RegisterOptions) (*AccountResult, error) {
 	}
 	birthday := NormalizeBirthday(opts.Birthday)
 
+	// Pre-warm the PX sensor BEFORE bootstrap(), exactly like roblox_flow.py main().
+	// Measured: sensor cookies established before bootstrap() pass /v2/captcha
+	// (4/4 -> 2/4 in one run), while a sensor run after bootstrap()/signup gets
+	// 403 every time (0/4) because the _pxvid/pxcts are bound to the session.
+	if opts.AutoPX && !client.HasPXCookies() && strings.TrimSpace(opts.RedemptionToken) == "" {
+		if _, pxErr := client.RefreshPXSensor(nil); pxErr != nil {
+			log.Warn().Err(pxErr).Msg("[Roblox] Initial PX sensor pre-warm failed")
+		}
+	}
 	if _, err := client.bootstrap(); err != nil {
 		return nil, err
 	}

@@ -753,28 +753,10 @@ func (c *Client) captcha(challengeID string) (string, error) {
 	_, hasBlock := data["blockScript"]
 	_, hasApp := data["appId"]
 
-	// PX scores the egress IP, not the cookie: retrying the sensor on the same
-	// IP almost never helps (measured ~0 gain; 4 sensor runs just waste time).
-	// Do ONE fresh sensor run with the block payload parameters, then either
-	// succeed or return PXBlockedError so Register rotates to a new IP.
-	if hasBlock && hasApp && c.autoPX {
-		c.clearPXCookies()
-		if _, pxErr := c.RefreshPXSensor(extractPXBlockParams(data)); pxErr != nil {
-			log.Warn().Err(pxErr).Msg("[Roblox] PX sensor refresh failed")
-		} else {
-			time.Sleep(800 * time.Millisecond)
-			st, data, text, err = c.captchaOnce(challengeID)
-			if err != nil {
-				return "", fmt.Errorf("captcha retry request: %w", err)
-			}
-			if tok, ok := data["redemption_token"].(string); ok && tok != "" {
-				return tok, nil
-			}
-			_, hasBlock = data["blockScript"]
-			_, hasApp = data["appId"]
-		}
-	}
-
+	// PX scores the egress IP, not the cookie. Retrying the sensor after a block
+	// on the same IP does not help: the pre-bootstrap sensor cookies are what
+	// passed (see registerOnce). So return PXBlockedError immediately and let
+	// Register rotate to a fresh sticky proxy IP.
 	if hasBlock && hasApp {
 		appID, _ := data["appId"].(string)
 		uID, _ := data["uuid"].(string)
