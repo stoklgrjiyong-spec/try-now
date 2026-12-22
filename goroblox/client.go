@@ -707,35 +707,33 @@ func (c *Client) captcha(challengeID string) (string, error) {
 
 	_, hasBlock := data["blockScript"]
 	_, hasApp := data["appId"]
-	lastBlock := data
 
-	// Match roblox_flow.py captcha(..., max_px_attempts=4)
-	for attempt := 1; hasBlock && hasApp && c.autoPX && attempt <= 4; attempt++ {
+	// PX scores the egress IP, not the cookie: retrying the sensor on the same
+	// IP almost never helps (measured ~0 gain; 4 sensor runs just waste time).
+	// Do ONE fresh sensor run with the block payload parameters, then either
+	// succeed or return PXBlockedError so Register rotates to a new IP.
+	if hasBlock && hasApp && c.autoPX {
 		c.clearPXCookies()
-		if _, pxErr := c.RefreshPXSensor(extractPXBlockParams(lastBlock)); pxErr != nil {
-			log.Warn().Err(pxErr).Int("attempt", attempt).Msg("[Roblox] PX sensor refresh failed")
-			break
-		}
-		time.Sleep(time.Duration(800+400*attempt) * time.Millisecond)
-
-		st, data, text, err = c.captchaOnce(challengeID)
-		if err != nil {
-			return "", fmt.Errorf("captcha retry request: %w", err)
-		}
-		if tok, ok := data["redemption_token"].(string); ok && tok != "" {
-			return tok, nil
-		}
-		_, hasBlock = data["blockScript"]
-		_, hasApp = data["appId"]
-		if hasBlock && hasApp {
-			lastBlock = data
+		if _, pxErr := c.RefreshPXSensor(extractPXBlockParams(data)); pxErr != nil {
+			log.Warn().Err(pxErr).Msg("[Roblox] PX sensor refresh failed")
+		} else {
+			time.Sleep(800 * time.Millisecond)
+			st, data, text, err = c.captchaOnce(challengeID)
+			if err != nil {
+				return "", fmt.Errorf("captcha retry request: %w", err)
+			}
+			if tok, ok := data["redemption_token"].(string); ok && tok != "" {
+				return tok, nil
+			}
+			_, hasBlock = data["blockScript"]
+			_, hasApp = data["appId"]
 		}
 	}
 
 	if hasBlock && hasApp {
-		appID, _ := lastBlock["appId"].(string)
-		uID, _ := lastBlock["uuid"].(string)
-		vid, _ := lastBlock["vid"].(string)
+		appID, _ := data["appId"].(string)
+		uID, _ := data["uuid"].(string)
+		vid, _ := data["vid"].(string)
 		return "", &PXBlockedError{AppID: appID, UUID: uID, VID: vid}
 	}
 	return "", fmt.Errorf("captcha failed (HTTP %d): %s", st, truncate(text, 300))

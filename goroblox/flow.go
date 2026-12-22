@@ -79,12 +79,12 @@ func isRetryableSessionErr(err error) bool {
 		strings.Contains(msg, "challenge continue HTTP 404")
 }
 
-// Register executes the pure-HTTP Roblox signup flow with up to 6 session/IP rotations
-// matching roblox_flow.py's run_with_rotation(attempts=6).
+// Register executes the pure-HTTP Roblox signup flow with up to 6 session/IP rotations.
 //
-// Unlike roblox_flow.py (which only rotates when a proxy is set), the Go port always
-// retries: with a rotating proxy every attempt moves to a fresh sticky exit IP; on a
-// direct connection it retries the same IP with a fresh session.
+// Each attempt makes at most 2 sensor runs (one before /v2/captcha and one after a
+// block); PX scores the egress IP, so the main lever is rotating to a fresh sticky
+// proxy IP on PXBlocked / 404. Direct connections retry the same IP with a fresh
+// session (rarely helps, harmless).
 func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
 	log.Info().
 		Bool("auto_px", opts.AutoPX).
@@ -93,7 +93,7 @@ func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
 		Msg("[Roblox] Register request")
 
 	maxAttempts := 6
-	if opts.AutoPX == false || strings.TrimSpace(opts.PXCookies) != "" || strings.TrimSpace(opts.RedemptionToken) != "" {
+	if !opts.AutoPX || strings.TrimSpace(opts.PXCookies) != "" || strings.TrimSpace(opts.RedemptionToken) != "" {
 		maxAttempts = 1
 	}
 
@@ -129,15 +129,6 @@ func registerOnce(proxy string, opts RegisterOptions) (*AccountResult, error) {
 	}
 	birthday := NormalizeBirthday(opts.Birthday)
 
-	// Pre-warm the PX sensor before bootstrap(), like roblox_flow.py main().
-	// Unlike the Python client (which injects sensor cookies before the first
-	// request and keeps them across bootstrap), the Go port refreshes again
-	// right before /v2/captcha; that second sensor run is what PX scores.
-	if opts.AutoPX && !client.HasPXCookies() && strings.TrimSpace(opts.RedemptionToken) == "" {
-		if _, pxErr := client.RefreshPXSensor(nil); pxErr != nil {
-			log.Warn().Err(pxErr).Msg("[Roblox] Initial PX sensor pre-warm failed")
-		}
-	}
 	if _, err := client.bootstrap(); err != nil {
 		return nil, err
 	}
