@@ -146,10 +146,24 @@ PX_SENSOR_JS = os.path.join(SCRIPT_DIR, "px_sensor.js")
 PX_SENSOR_JS_BIN = os.path.join(SCRIPT_DIR, "px-main.min.js")
 
 
-def _run_px_sensor_once(timeout=45):
+def _run_px_sensor_once(timeout=45, proxy=None, block=None):
     import subprocess
+    env = dict(os.environ)
+    if proxy:
+        env["PX_PROXY"] = proxy
+    else:
+        env.pop("PX_PROXY", None)
+    if block:
+        if block.get("uuid"):
+            env["PX_UUID"] = str(block["uuid"])
+        if block.get("vid"):
+            env["PX_VID"] = str(block["vid"])
+        if block.get("hostUrl"):
+            env["PX_HOST_URL"] = str(block["hostUrl"])
+        if block.get("jsClientSrc"):
+            env["PX_JS_CLIENT_SRC"] = str(block["jsClientSrc"])
     r = subprocess.run(["node", PX_SENSOR_JS, PX_SENSOR_JS_BIN],
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, timeout=timeout, env=env)
     m = re.search(r'COOKIES_JSON=(".*")', r.stdout or "")
     if not m:
         raise RuntimeError("px sensor produced no cookies: %s" % (r.stderr or r.stdout)[-300:])
@@ -175,20 +189,24 @@ def ensure_sticky_proxy(proxy):
     return "%s://%s@%s:%s" % (p.scheme, auth, host, p.port or 823)
 
 
-def px_sensor_cookies(timeout=45, avoid_px3=True, attempts=4):
+def px_sensor_cookies(timeout=45, avoid_px3=True, attempts=4, proxy=None, block=None):
     """Run the HUMAN/PerimeterX sensor (main.min.js) in jsdom and return its cookies.
 
     The sensor always issues _pxvid + pxcts and sometimes also _px3. Observed
     live: a session carrying only _pxvid/pxcts got a captcha redemption_token,
     while a jsdom-issued _px3 got the block payload again. Retry until a set
     without _px3 is produced (or attempts run out), then strip _px3.
+
+    `proxy` routes the sensor's own collector requests through the same egress
+    IP as the HTTP client (PX cookies are IP-bound); `block` passes the
+    uuid/vid/hostUrl returned by POST /v2/captcha into the sensor.
     Requires `node` and `jsdom` (see README).
     """
     if not os.path.exists(PX_SENSOR_JS):
         raise RuntimeError("px sensor helper not found: %s" % PX_SENSOR_JS)
     ck = {}
     for i in range(max(1, attempts)):
-        ck = _run_px_sensor_once(timeout=timeout)
+        ck = _run_px_sensor_once(timeout=timeout, proxy=proxy, block=block)
         if not avoid_px3 or "_px3" not in ck:
             break
     if avoid_px3:
@@ -221,12 +239,25 @@ class RobloxClient:
     def has_px_cookies(self):
         return any(c.name in ("_pxvid", "_pxcts", "_px3") for c in self.s.cookies.jar)
 
-    def refresh_px_sensor(self):
+    def clear_px_cookies(self):
+        """Drop previously-injected sensor cookies (keep Roblox ones like _pxhd)."""
+        for c in list(self.s.cookies.jar):
+            if c.name in ("_pxvid", "pxcts", "_px3"):
+                try:
+                    self.s.cookies.jar.clear(c.domain, c.path, c.name)
+                except Exception:
+                    try:
+                        self.s.cookies.delete(c.name, domain=c.domain, path=c.path)
+                    except Exception:
+                        pass
+
+    def refresh_px_sensor(self, block=None):
         """Obtain fresh PX sensor cookies via node/jsdom and load them into the session."""
         print("[px] running PX sensor (jsdom) for _pxvid/pxcts ...")
-        ck = px_sensor_cookies()
+        ck = px_sensor_cookies(proxy=self.proxy, block=block)
         self.set_px_cookies(ck)
-        print("[px] sensor cookies: %s" % ", ".join(sorted(ck)))
+        print("[px] sensor cookies: %s%s" % (", ".join(sorted(ck)),
+                                             " (via proxy)" if self.proxy else ""))
         return ck
 
     # -- request helpers -------------------------------------------------
@@ -414,24 +445,35 @@ class RobloxClient:
             data = {}
         return r.status_code, data, text
 
-    def captcha(self, challenge_id):
+    def captcha(self, challenge_id, max_px_attempts=4):
         """Return redemption token. If the PX block comes back and auto_px is on,
-        run the sensor for fresh _pxvid/pxcts cookies and retry once."""
+        run the sensor for fresh _pxvid/pxcts cookies and retry (PX also scores
+        the egress IP, so a few fresh sensor runs may be needed)."""
         st, data, text = self._captcha_once(challenge_id)
         if isinstance(data, dict) and data.get("redemption_token"):
             return data["redemption_token"]
         blocked = isinstance(data, dict) and data.get("blockScript") and data.get("appId")
-        if blocked and self.auto_px:
+        last_block = data if blocked else None
+        attempt = 0
+        while blocked and self.auto_px and attempt < max(1, max_px_attempts):
+            attempt += 1
             try:
-                self.refresh_px_sensor()
+                self.clear_px_cookies()
+                self.refresh_px_sensor(block=data if isinstance(data, dict) else None)
             except Exception as ex:
                 print("[px] sensor unavailable: %s" % ex)
+                break
+            # small pause so the collector round-trips settle before /v2/captcha
+            time.sleep(0.8 + 0.4 * attempt)
             st, data, text = self._captcha_once(challenge_id)
             if isinstance(data, dict) and data.get("redemption_token"):
+                print("[px] captcha accepted on attempt %d" % attempt)
                 return data["redemption_token"]
             blocked = isinstance(data, dict) and data.get("blockScript") and data.get("appId")
+            if blocked:
+                last_block = data
         if blocked:
-            raise PXBlocked(data)
+            raise PXBlocked(last_block)
         raise RuntimeError("captcha failed: HTTP %s %s" % (st, text[:300]))
 
     def continue_challenge(self, challenge_id, challenge_type, metadata):
@@ -544,8 +586,14 @@ class RobloxClient:
                 "x-retry-attempt": "1",
             }
         body = {"ctype": "Username", "cvalue": username, "password": password}
-        r = self.request("POST", LOGIN_URL, headers=self._headers(extra, json_body=True),
-                         data=json.dumps(body))
+        for attempt in range(3):
+            r = self.request("POST", LOGIN_URL, headers=self._headers(extra, json_body=True),
+                             data=json.dumps(body))
+            if r.status_code == 403 and "Token Validation Failed" in (r.text or ""):
+                # stale XSRF token: the response carries a fresh x-csrf-token header
+                if self.csrf:
+                    continue
+            return r
         return r
 
     def whoami(self):
@@ -651,6 +699,50 @@ def parse_px_cookies(spec):
 
 
 # --------------------------------------------------------------------------- modes
+
+
+def fresh_session(cfg, args_like=None):
+    """Build a fresh client. With a rotating proxy, rotate the sticky exit IP:
+    PX/HUMAN scores per-IP, so a blocked IP stays blocked — a new IP starts clean."""
+    proxy = ensure_sticky_proxy(cfg.get("proxy"))
+    return RobloxClient(impersonate=cfg.get("impersonate") or "chrome154",
+                        proxy=proxy, timeout=int(cfg.get("timeout") or 40),
+                        auto_px=True)
+
+
+def _exit_ip(client):
+    try:
+        return client.get("https://api.ipify.org?format=json", timeout=15).text.strip()
+    except Exception:
+        return "?"
+
+
+def run_with_rotation(cfg, work, attempts=6, blockable=True):
+    """Run `work(client)` retrying on PX blocks / 404 captcha sessions.
+
+    Each retry drops the session entirely and (when a rotating proxy is set)
+    moves to a fresh egress IP, since PX's verdict is IP-bound.
+    Returns the first non-None result; raises the last exception otherwise.
+    """
+    last = None
+    for i in range(max(1, attempts)):
+        client = fresh_session(cfg)
+        try:
+            return work(client)
+        except PXBlocked as ex:
+            last = ex
+            print("[retry] attempt %d/%d blocked by PerimeterX (exit IP %s)"
+                  % (i + 1, attempts, _exit_ip(client) if client.proxy else "direct"))
+        except RuntimeError as ex:
+            msg = str(ex)
+            last = ex
+            if blockable and ("captcha failed: HTTP 404" in msg
+                              or "challenge continue failed: HTTP 404" in msg):
+                print("[retry] attempt %d/%d: captcha session gone (404): %s"
+                      % (i + 1, attempts, msg[:120]))
+            else:
+                raise
+    raise last
 
 
 def do_register(client, cfg, username=None, password=None, birthday=None, redemption_token=None,
@@ -892,35 +984,62 @@ def main(argv=None):
     if args.px3:
         px["_px3"] = args.px3
 
-    client = RobloxClient(impersonate=cfg.get("impersonate") or "chrome154",
-                          proxy=None if args.no_proxy else ensure_sticky_proxy(cfg.get("proxy")),
-                          timeout=int(cfg.get("timeout") or 40), px_cookies=px,
-                          auto_px=not args.no_px_auto)
     try:
-        if not px and not args.no_px_auto:
-            try:
-                client.refresh_px_sensor()
-            except Exception as ex:
-                print("[px] sensor unavailable (%s); continuing without it" % ex)
         if args.mode == "register":
             uname = args.username or cfg.get("username")
             pw = args.password or cfg.get("password")
             if not args.json:
                 uname = prompt_username(uname or "")
                 pw = prompt_password(pw or "")
-            do_register(client, cfg, username=uname,
-                        password=pw,
-                        birthday=args.birthday or cfg.get("birthday"),
-                        redemption_token=args.redemption_token, as_json=args.json)
+
+            def work(client):
+                if px:
+                    client.set_px_cookies(px)
+                elif not args.no_px_auto:
+                    try:
+                        client.refresh_px_sensor()
+                    except Exception as ex:
+                        print("[px] sensor unavailable (%s); continuing without it" % ex)
+                return do_register(client, cfg, username=uname,
+                                   password=pw,
+                                   birthday=args.birthday or cfg.get("birthday"),
+                                   redemption_token=args.redemption_token, as_json=args.json)
+
+            if px or args.no_px_auto:
+                # manual cookies / sensor disabled: single session, no rotation
+                return run_with_rotation(cfg, work, attempts=1) or 0
+            return run_with_rotation(cfg, work) or 0
         elif args.mode == "login":
             uname = args.username or cfg.get("username")
             pw = args.password or cfg.get("password")
             if not args.json:
                 uname = prompt_username(uname or "")
                 pw = prompt_password(pw or "")
-            do_login(client, cfg, uname, pw,
-                     redemption_token=args.redemption_token, as_json=args.json)
-        return 0
+
+            def work(client):
+                if px:
+                    client.set_px_cookies(px)
+                elif not args.no_px_auto:
+                    try:
+                        client.refresh_px_sensor()
+                    except Exception as ex:
+                        print("[px] sensor unavailable (%s); continuing without it" % ex)
+                return do_login(client, cfg, uname, pw,
+                                redemption_token=args.redemption_token, as_json=args.json)
+
+            if px or args.no_px_auto:
+                return run_with_rotation(cfg, work, attempts=1) or 0
+            return run_with_rotation(cfg, work) or 0
+    except PXBlocked:
+        print("[blocked] PerimeterX/HUMAN challenge blocked /v2/captcha after all retries.",
+              file=sys.stderr)
+        print("          Try: --no-proxy (direct IP passes more often), rotate the proxy,",
+              file=sys.stderr)
+        print("          or supply --px3 / --px-cookies / --redemption-token.", file=sys.stderr)
+        return 3
+    except Exception as ex:
+        print("[error] %s" % ex, file=sys.stderr)
+        return 1
     except PXBlocked:
         print("[blocked] PerimeterX/HUMAN challenge blocked /v2/captcha (sensor cookies missing or stale).",
               file=sys.stderr)

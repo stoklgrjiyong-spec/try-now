@@ -134,7 +134,13 @@ returns `{"redemption_token": ...}` instead of the block payload.
 
 `px_sensor.js` runs `px-main.min.js` in jsdom and prints the resulting cookies;
 `roblox_flow.py` invokes it automatically (Node + `node_modules/jsdom`), then
-falls back to the manual options if the sensor fails:
+falls back to the manual options if the sensor fails. The sensor's own collector
+requests are routed through the same egress proxy (`PX_PROXY` in jsdom's
+`ResourceLoader`) and receive the block payload's `uuid`/`vid`/`hostUrl`, because
+PX cookies are IP-bound. Since PX also scores the egress IP, the captcha step
+retries the sensor up to 4 times with fresh cookies before giving up:
+
+
 
 1. **`--px3 <value>` / `--px-cookies '_pxvid=...; pxcts=...'`** — reuse PX
    cookies from a browser session on the same egress IP (cookies are IP-bound
