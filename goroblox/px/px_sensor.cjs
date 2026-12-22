@@ -73,12 +73,10 @@ const dom = new JSDOM('<!DOCTYPE html><html><head></head><body></body></html>', 
   pretendToBeVisual: true,
 });
 const w = dom.window;
-const NATIVE_UA = process.env.PX_USER_AGENT || (w.navigator && w.navigator.userAgent) || '';
-// px.go passes the Chrome UA via PX_USER_AGENT; also apply it to the JSDOM navigator
-// so the sensor's fingerprint matches the TLS client's chromeUA.
-if (process.env.PX_USER_AGENT && w.navigator) {
-  try { Object.defineProperty(w.navigator, 'userAgent', { value: process.env.PX_USER_AGENT, configurable: true }); } catch (_) {}
-}
+// Keep jsdom's own navigator UA for the sensor: overriding it to Chrome made the
+// sensor's fingerprint inconsistent and PX started issuing _px3 / blocking
+// (measured: Chrome UA -> 1/4 pass + _px3 in 3/5; jsdom UA -> 4/5 pass, 0/5 _px3).
+const NATIVE_UA = (w.navigator && w.navigator.userAgent) || '';
 
 if (BRIDGE_URL) {
   const OrigXHR = w.XMLHttpRequest;

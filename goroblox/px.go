@@ -300,7 +300,6 @@ func runPXSensorOnce(timeout time.Duration, bridgeURL string, params *PXSensorPa
 			env = append(env, "PX_JS_CLIENT_SRC="+params.JSClientSrc)
 		}
 	}
-	env = append(env, "PX_USER_AGENT="+chromeUA)
 	cmd.Env = env
 
 	var stdout, stderr bytes.Buffer
