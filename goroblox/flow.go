@@ -86,36 +86,47 @@ func isRetryableSessionErr(err error) bool {
 // one /v2/captcha call. On PXBlocked / 404 the attempt is abandoned and Register
 // rotates to a fresh sticky proxy IP. Direct connections retry the same IP with
 // a fresh session (rarely helps, harmless).
+//
+// PX passes roughly 50% of residential IPs per attempt, so a single 6-attempt
+// run still fails ~1-2% of the time; the outer loop (maxRounds) gives a second
+// full round of fresh IPs before giving up. On rate-limit (429) it stops early.
 func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
-	log.Info().
-		Bool("auto_px", opts.AutoPX).
-		Bool("has_proxy", strings.TrimSpace(proxy) != "").
-		Int("count", 1).
-		Msg("[Roblox] Register request")
-
 	maxAttempts := 6
 	if !opts.AutoPX || strings.TrimSpace(opts.PXCookies) != "" || strings.TrimSpace(opts.RedemptionToken) != "" {
 		maxAttempts = 1
 	}
+	maxRounds := 2
+	if maxAttempts == 1 {
+		maxRounds = 1
+	}
 
 	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		attemptProxy := rotateStickyProxy(proxy)
-		if attemptProxy != "" {
-			log.Debug().Str("proxy_user", proxyUserOnly(attemptProxy)).Msg("[Roblox] Attempt using proxy session")
-		}
-		res, err := registerOnce(attemptProxy, opts)
-		if err == nil {
-			if attempt > 1 {
-				log.Info().Int("attempt", attempt).Int("max", maxAttempts).Str("username", res.Username).Msg("[Roblox] Register succeeded after IP rotation")
+	for round := 1; round <= maxRounds; round++ {
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			attemptProxy := rotateStickyProxy(proxy)
+			if attemptProxy != "" {
+				log.Debug().Str("proxy_user", proxyUserOnly(attemptProxy)).Msg("[Roblox] Attempt using proxy session")
 			}
-			return res, nil
+			res, err := registerOnce(attemptProxy, opts)
+			if err == nil {
+				if round > 1 || attempt > 1 {
+					log.Info().Int("round", round).Int("attempt", attempt).Int("max", maxAttempts).Str("username", res.Username).Msg("[Roblox] Register succeeded after IP rotation")
+				}
+				return res, nil
+			}
+			lastErr = err
+			if !isRetryableSessionErr(err) || (round == maxRounds && attempt == maxAttempts) {
+				// Non-retryable (e.g. 429 rate limit, validation error): stop now.
+				if !isRetryableSessionErr(err) {
+					return nil, err
+				}
+				break
+			}
+			log.Warn().Err(err).Int("round", round).Int("attempt", attempt).Int("max", maxAttempts).Msg("[Roblox] Exit IP blocked by PerimeterX, rotating to fresh IP")
 		}
-		lastErr = err
-		if !isRetryableSessionErr(err) || attempt == maxAttempts {
-			break
+		if maxRounds > 1 && round < maxRounds {
+			log.Info().Int("round", round).Int("max_rounds", maxRounds).Msg("[Roblox] All attempts in round blocked, starting next round with fresh IPs")
 		}
-		log.Warn().Err(err).Int("attempt", attempt).Int("max", maxAttempts).Msg("[Roblox] Exit IP blocked by PerimeterX, rotating to fresh IP")
 	}
 	return nil, lastErr
 }
