@@ -100,6 +100,9 @@ func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attemptProxy := rotateStickyProxy(proxy)
+		if attemptProxy != "" {
+			log.Debug().Str("proxy_user", proxyUserOnly(attemptProxy)).Msg("[Roblox] Attempt using proxy session")
+		}
 		res, err := registerOnce(attemptProxy, opts)
 		if err == nil {
 			if attempt > 1 {

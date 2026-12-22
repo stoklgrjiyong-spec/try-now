@@ -145,6 +145,14 @@ func EnsureStickyProxy(proxy string) string {
 // rotateStickyProxy returns a proxy URL with a brand-new __sessid-<hex> so each
 // retry attempt exits through a fresh DataImpulse IP. Non-DataImpulse proxies are
 // returned unchanged (there is no sticky session to rotate).
+func proxyUserOnly(proxy string) string {
+	u, err := url.Parse(proxy)
+	if err != nil || u.User == nil {
+		return ""
+	}
+	return u.User.Username()
+}
+
 func rotateStickyProxy(proxy string) string {
 	pStr := strings.TrimSpace(proxy)
 	if pStr == "" {
