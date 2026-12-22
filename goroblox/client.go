@@ -142,6 +142,43 @@ func EnsureStickyProxy(proxy string) string {
 	return u.String()
 }
 
+// rotateStickyProxy returns a proxy URL with a brand-new __sessid-<hex> so each
+// retry attempt exits through a fresh DataImpulse IP. Non-DataImpulse proxies are
+// returned unchanged (there is no sticky session to rotate).
+func rotateStickyProxy(proxy string) string {
+	pStr := strings.TrimSpace(proxy)
+	if pStr == "" {
+		return ""
+	}
+	if !strings.Contains(pStr, "://") {
+		pStr = "http://" + pStr
+	}
+	u, err := url.Parse(pStr)
+	if err != nil {
+		return proxy
+	}
+	if !strings.Contains(strings.ToLower(u.Hostname()), "dataimpulse") {
+		return pStr
+	}
+	user, pass, hasPass := "", "", false
+	if u.User != nil {
+		user = u.User.Username()
+		pass, hasPass = u.User.Password()
+	}
+	if i := strings.Index(user, "__sessid-"); i >= 0 {
+		user = user[:i]
+	}
+	buf := make([]byte, 4)
+	_, _ = rand.Read(buf)
+	user2 := user + "__sessid-" + hex.EncodeToString(buf)
+	if hasPass {
+		u.User = url.UserPassword(user2, pass)
+	} else {
+		u.User = url.User(user2)
+	}
+	return u.String()
+}
+
 // New creates a Roblox client with Chrome TLS impersonation and optional PX cookies.
 func New(proxy string, pxCookies map[string]string, autoPX bool) *Client {
 	sticky := EnsureStickyProxy(proxy)

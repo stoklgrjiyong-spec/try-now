@@ -99,7 +99,8 @@ func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		res, err := registerOnce(proxy, opts)
+		attemptProxy := rotateStickyProxy(proxy)
+		res, err := registerOnce(attemptProxy, opts)
 		if err == nil {
 			if attempt > 1 {
 				log.Info().Int("attempt", attempt).Int("max", maxAttempts).Str("username", res.Username).Msg("[Roblox] Register succeeded after IP rotation")

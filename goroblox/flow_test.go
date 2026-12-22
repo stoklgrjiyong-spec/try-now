@@ -144,6 +144,24 @@ func TestEnsureStickyProxyInjectsSessidKeepsPort(t *testing.T) {
 	}
 }
 
+func TestRotateStickyProxyReplacesSessid(t *testing.T) {
+	base := "http://user__cr.id__sessid-aaaa:pass@gw.dataimpulse.com:823"
+	got := rotateStickyProxy(base)
+	if got == base {
+		t.Fatalf("expected a fresh sessid, got unchanged %q", got)
+	}
+	if !strings.Contains(got, "user__cr.id__sessid-") || strings.Contains(got, "sessid-aaaa") {
+		t.Fatalf("expected sessid replaced, got %q", got)
+	}
+	if !strings.HasSuffix(got, "@gw.dataimpulse.com:823") {
+		t.Fatalf("expected port preserved, got %q", got)
+	}
+	plain := "http://user:pass@proxy.example.com:8080"
+	if rotateStickyProxy(plain) != plain {
+		t.Fatalf("non-dataimpulse proxy must be unchanged")
+	}
+}
+
 func TestDoRequestRetriesXSRFRotation(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
