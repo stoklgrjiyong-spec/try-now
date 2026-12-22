@@ -1,0 +1,228 @@
+package roblox
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	mrand "math/rand"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
+)
+
+// RegisterOptions configures automated Roblox account registration.
+type RegisterOptions struct {
+	Username        string
+	Password        string
+	Birthday        string
+	PXCookies       string
+	RedemptionToken string
+	AutoPX          bool
+}
+
+// AccountResult holds the created Roblox account details and session cookie.
+type AccountResult struct {
+	UserID   int64  `json:"user_id,omitempty"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Birthday string `json:"birthday"`
+	Cookie   string `json:"cookie,omitempty"`
+	Status   string `json:"status"`
+}
+
+func generateUsername() string {
+	buf := make([]byte, 3)
+	_, _ = rand.Read(buf)
+	return "kuru" + hex.EncodeToString(buf)
+}
+
+func generatePassword() string {
+	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!@#"
+	b := make([]byte, 14)
+	for i := range b {
+		b[i] = chars[mrand.Intn(len(chars))]
+	}
+	b[0] = 'K'
+	b[1] = 'u'
+	b[2] = '9'
+	b[3] = '_'
+	return string(b)
+}
+
+// NormalizeBirthday accepts "YYYY-MM-DD" or ISO-8601 and returns Roblox's ISO format.
+func NormalizeBirthday(b string) string {
+	s := strings.TrimSpace(b)
+	if s == "" {
+		return "1997-07-01T00:00:00.000Z"
+	}
+	if strings.Contains(s, "T") {
+		return s
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.Format("2006-01-02") + "T00:00:00.000Z"
+	}
+	return "1997-07-01T00:00:00.000Z"
+}
+
+func isRetryableSessionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := err.(*PXBlockedError); ok {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "captcha failed (HTTP 404)") ||
+		strings.Contains(msg, "challenge continue HTTP 404")
+}
+
+// Register executes the pure-HTTP Roblox signup flow with up to 6 session/IP rotations
+// matching roblox_flow.py's run_with_rotation(attempts=6).
+//
+// Unlike roblox_flow.py (which only rotates when a proxy is set), the Go port always
+// retries: with a rotating proxy every attempt moves to a fresh sticky exit IP; on a
+// direct connection it retries the same IP with a fresh session.
+func Register(proxy string, opts RegisterOptions) (*AccountResult, error) {
+	maxAttempts := 6
+	if opts.AutoPX == false || strings.TrimSpace(opts.PXCookies) != "" || strings.TrimSpace(opts.RedemptionToken) != "" {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		res, err := registerOnce(proxy, opts)
+		if err == nil {
+			if attempt > 1 {
+				log.Info().Int("attempt", attempt).Int("max", maxAttempts).Str("username", res.Username).Msg("[Roblox] Register succeeded after IP rotation")
+			}
+			return res, nil
+		}
+		lastErr = err
+		if !isRetryableSessionErr(err) || attempt == maxAttempts {
+			break
+		}
+		log.Warn().Err(err).Int("attempt", attempt).Int("max", maxAttempts).Msg("[Roblox] Exit IP blocked by PerimeterX, rotating to fresh IP")
+	}
+	return nil, lastErr
+}
+
+func registerOnce(proxy string, opts RegisterOptions) (*AccountResult, error) {
+	pxMap := ParsePXCookies(opts.PXCookies)
+	client := New(proxy, pxMap, opts.AutoPX)
+
+	username := strings.TrimSpace(opts.Username)
+	if username == "" {
+		username = generateUsername()
+	}
+	password := strings.TrimSpace(opts.Password)
+	if password == "" {
+		password = generatePassword()
+	}
+	birthday := NormalizeBirthday(opts.Birthday)
+
+	// Match roblox_flow.py order: refresh PX sensor before bootstrap()
+	if opts.AutoPX && !client.HasPXCookies() && strings.TrimSpace(opts.RedemptionToken) == "" {
+		if _, pxErr := client.RefreshPXSensor(nil); pxErr != nil {
+			log.Warn().Err(pxErr).Msg("[Roblox] Initial PX sensor pre-warm failed")
+		}
+	}
+	if _, err := client.bootstrap(); err != nil {
+		return nil, err
+	}
+	if _, err := client.getXSRF(); err != nil {
+		return nil, err
+	}
+
+	resolvedUser, err := client.resolveUsername(username, birthday)
+	if err != nil {
+		return nil, err
+	}
+	username = resolvedUser
+
+	if err := client.validatePassword(username, password); err != nil {
+		return nil, err
+	}
+
+	agreements, err := client.getAgreements()
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := client.getNonce()
+	if err != nil {
+		return nil, err
+	}
+	sai, err := BuildSAI(nonce, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+
+	payload := map[string]any{
+		"username":                   username,
+		"password":                   password,
+		"birthday":                   birthday,
+		"gender":                     3,
+		"isTosAgreementBoxChecked":   true,
+		"agreementIds":               agreements,
+		"auditSystemContent":         AuditContent,
+		"secureAuthenticationIntent": sai,
+	}
+
+	resp, raw, err := client.signup(payload, "", "", "")
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode != 200 {
+		ch := parseChallengeHeaders(resp)
+		if ch == nil {
+			return nil, fmt.Errorf("signup failed (HTTP %d): %s", resp.StatusCode, truncate(string(raw), 300))
+		}
+
+		finalType, finalMeta, err := client.completeChallenges(ch.ID, ch.Type, ch.Metadata, opts.RedemptionToken)
+		if err != nil {
+			return nil, err
+		}
+		metaBytes, _ := json.Marshal(finalMeta)
+		metaB64 := base64.StdEncoding.EncodeToString(metaBytes)
+
+		resp, raw, err = client.signup(payload, ch.ID, finalType, metaB64)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("signup failed after challenge (HTTP %d): %s", resp.StatusCode, truncate(string(raw), 300))
+		}
+	}
+
+	var signupRes struct {
+		UserID int64 `json:"userId"`
+	}
+	_ = json.Unmarshal(raw, &signupRes)
+
+	who, whoStatus, _ := client.whoami()
+	if signupRes.UserID == 0 && who != nil {
+		if idFloat, ok := who["id"].(float64); ok {
+			signupRes.UserID = int64(idFloat)
+		}
+	}
+	cookie := client.ExtractRoblosecurity()
+
+	log.Info().
+		Int64("user_id", signupRes.UserID).
+		Str("username", username).
+		Int("whoami_status", whoStatus).
+		Bool("has_cookie", cookie != "").
+		Msg("[Roblox] Register succeeded")
+
+	return &AccountResult{
+		UserID:   signupRes.UserID,
+		Username: username,
+		Password: password,
+		Birthday: birthday,
+		Cookie:   cookie,
+		Status:   "SUCCESS",
+	}, nil
+}
