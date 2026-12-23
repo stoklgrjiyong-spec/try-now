@@ -193,7 +193,7 @@ func New(proxy string, pxCookies map[string]string, autoPX bool) *Client {
 
 	opts := []tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(40),
-		tls_client.WithClientProfile(profiles.Chrome_146),
+		tls_client.WithClientProfile(profiles.Chrome_133),
 		tls_client.WithCookieJar(tls_client.NewCookieJar()),
 	}
 	if sticky != "" {

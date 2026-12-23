@@ -105,6 +105,8 @@ func findPXSensorAssets() (scriptPath, binPath, nodePathEnv string, err error) {
 		filepath.Join(exeDir, "internal/roblox/px"),
 		filepath.Join(exeDir, "../internal/roblox/px"),
 		filepath.Join(exeDir, "px"),
+		filepath.Join(cwd, "px"),
+		filepath.Join(cwd, "goroblox", "px"),
 	}
 
 	for _, dir := range candidateRoots {
