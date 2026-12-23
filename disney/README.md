@@ -102,3 +102,41 @@ Both `anchor` and `capsolver` tokens are accepted by the GraphQL endpoints
 - **Device removal**: `exchangeAccessTokenForActionGrant` currently returns
   `idp.error.auth.auth-time-expired` (session came from a refresh token, auth_time is
   old). Removing a device needs a fresh authentication (password login + OTP).
+
+---
+
+## Register flow (`disney_register.py`)
+
+`disney_register.py` rebuilds the account **registration** flow from
+`disneyregis.har` (WebInspector HAR, 2191 entries, client `DTCI-DISNEYPLUS.WEB`,
+locale `en-UK`, region `ID`) and runs it over plain `requests` + Playwright.
+
+Flow: `registerDevice` -> `exchangeDeviceGrantForAccessToken` -> `/authorize`
+(PKCE S256 + `twdc_auth_options`) -> `getUnauthenticatedAssignments` ->
+`checkUserFlow` -> reCAPTCHA Enterprise (`6Lcx8hUtAAAAAA3X3cEnP2NXw35jJutlVQ_Fb1Ln`,
+action `register`) -> `mutation register` -> `/migrate-token` ->
+`getAuthenticatedAssignments` -> `checkAccessPolicy` ->
+`updateMarketingAndLegal` -> `/finish-authorize` -> `/token`
+(authorization_code + code_verifier) -> optional `activeSession`.
+
+```bash
+cd /root/disney
+pip install requests playwright && playwright install chromium
+
+# dry run (device + authorize + checkUserFlow only)
+python3 disney_register.py --email user@example.com --password 'Passw0rd!23' \
+  --proxy http://user:pass@host:port --dry-run
+
+# full register
+python3 disney_register.py --email user@example.com --password 'Passw0rd!23' \
+  --region ID --ui-locales en-UK \
+  --proxy http://user:pass@host:port --out tokens.json
+```
+
+- reCAPTCHA token: minted headlessly via Playwright by default; pass a fresh
+  token with `--recaptcha-token` to skip the browser.
+- `/graph/v1/device/graphql` is geofenced by egress IP (`Forbidden location`
+  outside supported regions); use `--proxy` with an ID exit.
+- Additional profile fields: `--first-name`, `--last-name`, `--date-of-birth`,
+  `--gender`; `--marketing` (JSON array); `--legal-assertions`.
+- `disneyregis.har` (320 MB) is gitignored; keep it locally.
