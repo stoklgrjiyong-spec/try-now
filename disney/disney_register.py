@@ -63,6 +63,19 @@ Usage
   # Dry run: device register + authorize + checkUserFlow only
   python3 disney_register.py --email user@example.com --password 'Passw0rd!23' \
       --proxy http://user:pass@host:port --dry-run
+
+Batch mode
+----------
+  # emails.txt: one `email,password` per line (or bare email + --password)
+  # proxies.txt: one proxy URL per line, rotated per account
+  python3 disney_register.py --emails-file emails.txt --proxies-file proxies.txt \
+      --region ID --out tokens.json --out-csv tokens.csv --delay 2
+
+  # tokens.json is a list of per-account results; tokens.csv has the summary
+  # columns (email,status,identity_id,username,account_id,access_token,...).
+  # DataImpulse proxy usernames get a fresh `__sessid-<hex>` per account so a
+  # whole registration exits through one IP. Failures are recorded per row and
+  # the batch continues; exit code is 2 if any account errored.
 """
 
 from __future__ import annotations
@@ -70,6 +83,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import csv
 import hashlib
 import json
 import os
@@ -1366,9 +1380,12 @@ class DisneyRegistrar:
             "ui_locales": self.ui_locales,
         }
 
-        self.register_device()
+        if not self.device_grant:
+            self.register_device()
+            result["device_registered"] = True
+        else:
+            result["device_registered"] = False
         result["device_id"] = self.device_id
-        result["device_registered"] = True
 
         self.start_authorize()
         result["interaction_base"] = self.interaction_base
@@ -1445,12 +1462,118 @@ def _parse_marketing(spec: Optional[str]) -> Optional[list]:
     return val
 
 
+def _load_accounts(path: str, default_password: Optional[str]) -> list:
+    """Read email[,password] per line (comma / tab / semicolon separated)."""
+    accounts = []
+    with open(path, newline="", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "\t" in line:
+                parts = line.split("\t", 1)
+            elif ";" in line and "," not in line:
+                parts = line.split(";", 1)
+            else:
+                row = next(csv.reader([line]))
+                parts = [row[0], row[1]] if len(row) > 1 else [row[0]]
+            email = parts[0].strip()
+            password = (
+                parts[1].strip()
+                if len(parts) > 1 and parts[1].strip()
+                else (default_password or "")
+            )
+            if not email or not password:
+                raise SystemExit(f"{path}:{lineno}: missing email or password")
+            accounts.append((email, password))
+    if not accounts:
+        raise SystemExit(f"{path}: no accounts found")
+    return accounts
+
+
+def _load_proxies(path: str) -> list:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                out.append(line)
+    return out
+
+
+def _sticky_proxy(proxy: Optional[str], index: int) -> Optional[str]:
+    """Append a unique DataImpulse __sessid so one account uses one exit IP."""
+    if not proxy or "dataimpulse" not in proxy or "sessid" in proxy:
+        return proxy
+    sep = proxy.find("://")
+    scheme = proxy[: sep + 3] if sep >= 0 else ""
+    rest = proxy[sep + 3 :] if sep >= 0 else proxy
+    userinfo, at, host = rest.partition("@")
+    if not at:
+        return proxy
+    sess = f"__sessid-{index:04x}{secrets.token_hex(2)}"
+    if ":" in userinfo:
+        user, pw = userinfo.split(":", 1)
+        userinfo = f"{user}{sess}:{pw}"
+    else:
+        userinfo = f"{userinfo}{sess}"
+    return f"{scheme}{userinfo}@{host}"
+
+
+def _write_json_atomic(path: str, obj) -> None:
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+CSV_COLUMNS = [
+    "email",
+    "status",
+    "identity_id",
+    "username",
+    "account_id",
+    "swid",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "expires_in",
+    "error",
+    "proxy_used",
+]
+
+
+def _write_csv(path: str, rows: list) -> None:
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in CSV_COLUMNS})
+    os.replace(tmp, path)
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Disney+ OneID registration flow reconstructed from disneyregis.har"
     )
-    ap.add_argument("--email", required=True)
-    ap.add_argument("--password", required=True)
+    ap.add_argument("--email", default=None)
+    ap.add_argument("--password", default=None)
+    ap.add_argument(
+        "--emails-file",
+        default=None,
+        help="batch mode: file with email[,password] per line (uses --password if omitted)",
+    )
+    ap.add_argument(
+        "--proxies-file",
+        default=None,
+        help="batch mode: proxy list, rotated per account (overrides --proxy)",
+    )
+    ap.add_argument("--out-csv", default=None, help="also write a summary CSV")
+    ap.add_argument("--delay", type=float, default=0.0, help="seconds between batch accounts")
     ap.add_argument("--region", default=REGION)
     ap.add_argument("--ui-locales", default=UI_LOCALES)
     ap.add_argument("--language-preference", default=LANGUAGE_PREFERENCE)
@@ -1472,18 +1595,28 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument(
         "--recaptcha-token",
         default=None,
-        help="fresh g-recaptcha-token for action=register (skips Playwright)",
+        help="fresh g-recaptcha-token for action=register (skips Playwright; single account only)",
     )
     ap.add_argument("--no-headless", action="store_true", help="run recaptcha browser headed")
     ap.add_argument("--proxy", default=None, help="http://user:pass@host:port")
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--out", default="tokens.json")
+    ap.add_argument("--device-id", default=None, help="reuse an existing device id")
+    ap.add_argument("--device-grant", default=None, help="reuse an existing device grant JWT")
     ap.add_argument(
         "--dry-run",
         action="store_true",
         help="stop after checkUserFlow (uses no reCAPTCHA / creates no account)",
     )
     args = ap.parse_args(argv)
+
+    batch = bool(args.emails_file)
+    if not batch and not args.email:
+        ap.error("--email or --emails-file is required")
+    if not batch and not args.password:
+        ap.error("--password is required with --email")
+    if batch and args.recaptcha_token:
+        ap.error("--recaptcha-token cannot be reused across batch accounts; omit it")
 
     marketing = _parse_marketing(args.marketing)
     legal = (
@@ -1492,9 +1625,7 @@ def main(argv: Optional[list] = None) -> int:
         else None
     )
 
-    reg = DisneyRegistrar(
-        email=args.email,
-        password=args.password,
+    common = dict(
         region=args.region,
         ui_locales=args.ui_locales,
         language_preference=args.language_preference,
@@ -1505,24 +1636,92 @@ def main(argv: Optional[list] = None) -> int:
         gender=args.gender,
         marketing=marketing,
         legal_assertions=legal,
-        recaptcha_token=args.recaptcha_token,
         recaptcha_headless=not args.no_headless,
-        proxy=args.proxy,
         timeout=args.timeout,
+        device_id=args.device_id,
+        device_grant=args.device_grant,
     )
 
-    try:
-        result = reg.run(dry_run=args.dry_run)
-    except DisneyFlowError as e:
-        print(f"[x] {e}", file=sys.stderr)
-        return 2
+    if not batch:
+        reg = DisneyRegistrar(
+            email=args.email,
+            password=args.password,
+            recaptcha_token=args.recaptcha_token,
+            proxy=args.proxy,
+            **common,
+        )
+        try:
+            result = reg.run(dry_run=args.dry_run)
+        except DisneyFlowError as e:
+            print(f"[x] {e}", file=sys.stderr)
+            return 2
+        result["status"] = "dry_run" if args.dry_run else "ok"
+        result["proxy_used"] = args.proxy
+        _write_json_atomic(args.out, result)
+        if args.out_csv:
+            _write_csv(args.out_csv, [result])
+        print(
+            json.dumps(
+                {k: v for k, v in result.items() if k != "session"},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        print(f"[+] saved -> {args.out}")
+        return 0
 
-    fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
-    print(json.dumps({k: v for k, v in result.items() if k != "session"}, indent=2, ensure_ascii=False))
-    print(f"[+] saved -> {args.out}")
-    return 0
+    accounts = _load_accounts(args.emails_file, args.password)
+    proxies = (
+        _load_proxies(args.proxies_file)
+        if args.proxies_file
+        else ([args.proxy] if args.proxy else [])
+    )
+    out_csv = args.out_csv or (os.path.splitext(args.out)[0] + ".csv")
+    results = []
+
+    for idx, (email, password) in enumerate(accounts, 1):
+        base_proxy = proxies[(idx - 1) % len(proxies)] if proxies else None
+        proxy = _sticky_proxy(base_proxy, idx)
+        print(
+            f"[{idx}/{len(accounts)}] {email} proxy={proxy.split('@')[-1] if proxy else 'direct'}",
+            file=sys.stderr,
+        )
+        reg = DisneyRegistrar(
+            email=email,
+            password=password,
+            recaptcha_token=None,
+            proxy=proxy,
+            **common,
+        )
+        try:
+            res = reg.run(dry_run=args.dry_run)
+            res["status"] = "dry_run" if args.dry_run else "ok"
+        except Exception as e:  # noqa: BLE001 - keep batch going per account
+            res = {
+                "email": email,
+                "region": args.region,
+                "status": "error",
+                "error": str(e)[:1000],
+            }
+        res["proxy_used"] = proxy
+        results.append(res)
+        _write_json_atomic(args.out, results)
+        _write_csv(out_csv, results)
+        print(
+            f"    -> {res['status']}"
+            + (f" ({res.get('error', '')[:160]})" if res["status"] == "error" else ""),
+            file=sys.stderr,
+        )
+        if args.delay and idx < len(accounts):
+            time.sleep(args.delay)
+
+    summary = [
+        {k: v for k, v in r.items() if k not in ("session", "access_token", "refresh_token", "id_token")}
+        for r in results
+    ]
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(f"[+] saved -> {args.out} ; {out_csv}")
+    return 0 if all(r["status"] != "error" for r in results) else 2
 
 
 if __name__ == "__main__":

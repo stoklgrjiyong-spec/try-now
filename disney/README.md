@@ -140,3 +140,47 @@ python3 disney_register.py --email user@example.com --password 'Passw0rd!23' \
 - Additional profile fields: `--first-name`, `--last-name`, `--date-of-birth`,
   `--gender`; `--marketing` (JSON array); `--legal-assertions`.
 - `disneyregis.har` (320 MB) is gitignored; keep it locally.
+
+### Batch mode (`disney_register.py`)
+
+```bash
+# emails.txt: one `email,password` per line (or bare email + --password)
+# proxies.txt: one proxy URL per line, rotated round-robin per account
+python3 disney_register.py --emails-file emails.txt --proxies-file proxies.txt \
+  --region ID --out tokens.json --out-csv tokens.csv --delay 2
+```
+
+- `tokens.json` = list of per-account results (full tokens + session); `tokens.csv` =
+  summary columns `email,status,identity_id,username,account_id,access_token,...,error,proxy_used`.
+- DataImpulse proxy usernames receive a unique `__sessid-<hex>` per account so each
+  registration sticks to one exit IP. Failures are recorded per row and the batch continues
+  (exit code 2 if any account errored).
+- `--device-id` / `--device-grant` reuse an existing device identity (useful for dry-runs
+  and resuming without re-running `registerDevice`).
+- `--recaptcha-token` is single-account only; batch mode mints one token per account.
+
+### Subscription + payment card (`disney_subscribe.py`)
+
+Rebuilds HAR entries 1939-2165: plans -> `screens/v1/subscription/preview` (offer/campaign
+and price resolution: monthly `88784ccc-...` 119000 IDR, annual `4573b990-...` 799000 IDR,
+campaign `d858a0f5-ca4d-3674-8667-600352531a07`) -> card tokenization
+`POST waf-elb-default-prod-bamtech.eu-central-1.bamgrid.com/tokens/sps` ->
+`PATCH /wallet/payment-cards/<paymentMethodId>` `{"isShared":false}` ->
+reCAPTCHA Enterprise `6LfGd1gpAAAAAGZgjyiaFLVETq2301KcgBt85qlD` action `signupPayment`
+(headless anchor->reload mint) -> `PUT /execution/v2/subscription/signup` ->
+`activeSession` + `me.subscriber.subscriptions`.
+
+```bash
+# preview only (offer/campaign/price)
+python3 disney_subscribe.py --tokens tokens.json --plan annual --dry-run
+
+# full flow (card fields or DISNEY_CARD_* env vars; --payment-method-id reuses a saved card)
+python3 disney_subscribe.py --tokens tokens.json --plan annual \
+  --card-number 4616994898252988 --cvv 687 --exp-month 6 --exp-year 2030 \
+  --card-holder 'Bagas Promono' --country ID \
+  --proxy http://user:pass@host:port --out subscription.json
+```
+
+The HAR capture's two signup attempts both returned `success:false` /
+`FLX-0200` (`formerror_notifyuser_payment`); the script prints the full response and exits
+with code 3 when `success=false`.
