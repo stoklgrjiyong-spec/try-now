@@ -18,7 +18,8 @@ Flow (request order mirrors the HAR):
   5. POST login.disney.com/api/graphql      getUnauthenticatedAssignments
   6. POST login.disney.com/api/graphql      checkUserFlow (email) -> REGISTRATION_FLOW
   7. Obtain Google reCAPTCHA Enterprise token, action="register"
-     (via Playwright, or supplied with --recaptcha-token)
+     (default: anchor->reload over pure requests; optional: Playwright,
+      or supplied with --recaptcha-token)
   8. POST login.disney.com/api/graphql      mutation register (input + g-recaptcha-token)
   9. POST login.disney.com/migrate-token    interaction_token + id_token + device_grant
        -> sso id_token + rotated interaction_token
@@ -41,24 +42,28 @@ Notes
   Use --proxy with a residential/datacenter exit in a supported region
   (the HAR ran from Indonesia, region=ID).
 * The register mutation is protected by reCAPTCHA Enterprise (site key
-  6Lcx8hUtAAAAAA3X3cEnP2NXw35jJutlVQ_Fb1Ln, action "register").  By default
-  the script opens the interaction page in headless Chromium (Playwright) and
-  calls grecaptcha.enterprise.execute() itself.  You can instead pass a fresh
-  token with --recaptcha-token.
+  6Lcx8hUtAAAAAA3X3cEnP2NXw35jJutlVQ_Fb1Ln, action "register").
+  Default mint is pure requests (`anchor_mint`): GET enterprise/anchor ->
+  POST enterprise/reload protobuf -> ["rresp", token].  `--recaptcha-provider
+  playwright` is still available as an optional fallback (needs Chromium),
+  or pass a fresh token with --recaptcha-token.
 * A default Disney+ profile is created server-side with the account; the
   registration response itself returns account=null and the /token response
   exposes session.account.id and the default profile after switchProfile.
 
 Usage
 -----
-  pip install requests playwright
-  playwright install chromium
+  pip install requests
 
   python3 disney_register.py \
       --email user@example.com --password 'Passw0rd!23' \
       --region ID --ui-locales en-UK \
       --proxy http://user:pass@host:port \
       --out tokens.json
+
+  # optional: use Chromium instead of anchor mint
+  # pip install playwright && playwright install chromium
+  # python3 disney_register.py ... --recaptcha-provider playwright
 
   # Dry run: device register + authorize + checkUserFlow only
   python3 disney_register.py --email user@example.com --password 'Passw0rd!23' \
@@ -87,6 +92,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -532,6 +538,170 @@ Q_ACTIVE_SESSION = (
 )
 
 
+# --------------------------------------------------------------------------
+# Headless reCAPTCHA Enterprise mint (anchor -> reload), pure requests
+# --------------------------------------------------------------------------
+
+RECAPTCHA_ORIGIN = LOGIN_ORIGIN
+
+
+def _pb_varint(field: int, value: int) -> bytes:
+    out = bytearray([(field << 3) | 0])
+    v = int(value)
+    if v < 0:
+        v += 1 << 64
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_bytes(field: int, value) -> bytes:
+    if isinstance(value, str):
+        value = value.encode()
+    out = bytearray([(field << 3) | 2])
+    n = len(value)
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    out += value
+    return bytes(out)
+
+
+def _recaptcha_ver(session: requests.Session, site_key: str) -> str:
+    try:
+        r = session.get(
+            "https://www.google.com/recaptcha/enterprise.js?render=" + site_key,
+            headers={
+                "user-agent": DEFAULT_UA,
+                "accept": "*/*",
+                "referer": RECAPTCHA_ORIGIN + "/",
+                "accept-language": "en-US,en;q=0.9",
+            },
+            timeout=30,
+        )
+        m = re.search(r"releases/([^/]+)/recaptcha__en\.js", r.text or "")
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "HzvUlBBhftrPtgXS-eyBM8Au"
+
+
+def anchor_mint(
+    session: requests.Session,
+    action: str = RECAPTCHA_ACTION,
+    origin: str = RECAPTCHA_ORIGIN,
+    site_key: str = RECAPTCHA_SITE_KEY_ID,
+) -> str:
+    """Mint a reCAPTCHA Enterprise token via GET anchor -> POST reload.
+
+    Equivalent to grecaptcha.enterprise.execute(site_key, {action}) in the
+    browser; returned string is what the web app sends as g-recaptcha-token.
+    """
+    ver = _recaptcha_ver(session, site_key)
+    pu = urlparse(origin)
+    origin_port = "%s://%s:%s" % (
+        pu.scheme,
+        pu.hostname,
+        pu.port or (443 if pu.scheme == "https" else 80),
+    )
+    co = base64.b64encode(origin_port.encode()).decode().replace("=", ".")
+    cb = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(12))
+    anchor_url = (
+        "https://www.google.com/recaptcha/enterprise/anchor"
+        "?ar=1&k=%s&co=%s&hl=en&v=%s&size=invisible&anchor-ms=20000&execute-ms=30000"
+        "&ovv=CADq00gF&cb=%s" % (site_key, co, ver, cb)
+    )
+    headers = {
+        "user-agent": DEFAULT_UA,
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": "en-US,en;q=0.9",
+        "sec-fetch-storage-access": "none",
+        "sec-gpc": "1",
+        "referer": origin.rstrip("/") + "/",
+        "upgrade-insecure-requests": "1",
+        "sec-fetch-dest": "iframe",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "cross-site",
+        "priority": "u=4",
+    }
+    r = session.get(anchor_url, headers=headers, timeout=30)
+    if r.status_code != 200:
+        raise DisneyFlowError(f"recaptcha anchor failed: HTTP {r.status_code}")
+    m = re.search(r'id="recaptcha-token" value="([^"]+)"', r.text or "")
+    if not m:
+        raise DisneyFlowError("recaptcha anchor: recaptcha-token input not found")
+    anchor_tok = m.group(1)
+    body = (
+        _pb_bytes(1, ver)
+        + _pb_bytes(2, anchor_tok)
+        + _pb_bytes(5, str(secrets.randbelow(2 ** 31) - 2 ** 30))
+        + _pb_bytes(6, "q")
+        + _pb_bytes(8, action)
+        + _pb_bytes(14, site_key)
+        + _pb_varint(28, 20000)
+        + _pb_varint(29, 30000)
+    )
+    rh = {
+        "user-agent": DEFAULT_UA,
+        "accept": "*/*",
+        "accept-language": "en-US,en;q=0.9",
+        "content-type": "application/x-protobuffer",
+        "origin": "https://www.google.com",
+        "referer": anchor_url,
+        "sec-gpc": "1",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    }
+    r = session.post(
+        "https://www.google.com/recaptcha/enterprise/reload?k=" + site_key,
+        headers=rh,
+        data=body,
+        timeout=30,
+    )
+    if r.status_code != 200:
+        raise DisneyFlowError(f"recaptcha reload failed: HTTP {r.status_code}")
+    text = r.text or ""
+    if text.startswith(")]}'"):
+        text = text.split("\n", 1)[1] if "\n" in text else text[4:]
+    try:
+        arr = json.loads(text)
+    except Exception:
+        raise DisneyFlowError(f"recaptcha reload: bad JSON {text[:160]!r}")
+    if not isinstance(arr, list) or len(arr) < 2 or arr[0] != "rresp" or not isinstance(arr[1], str):
+        raise DisneyFlowError(f"recaptcha reload: unexpected response {str(arr)[:200]}")
+    if len(arr[1]) < 100:
+        raise DisneyFlowError(f"recaptcha reload: short token ({len(arr[1])})")
+    return arr[1]
+
+
+def playwright_proxy(proxy: Optional[str]) -> Optional[dict]:
+    """Split an authenticated proxy URL into Playwright's proxy dict."""
+    if not proxy:
+        return None
+    p = urlparse(proxy if "://" in proxy else "http://" + proxy)
+    out: Dict[str, Any] = {
+        "server": "%s://%s:%s" % (p.scheme, p.hostname, p.port or 80)
+    }
+    if p.username:
+        out["username"] = p.username
+    if p.password:
+        out["password"] = p.password
+    return out
+
+
 class DisneyFlowError(RuntimeError):
     """Raised when any step of the HAR flow fails."""
 
@@ -553,6 +723,7 @@ class DisneyRegistrar:
         marketing: Optional[list] = None,
         legal_assertions: Optional[list] = None,
         recaptcha_token: Optional[str] = None,
+        recaptcha_provider: str = "anchor",
         recaptcha_headless: bool = True,
         proxy: Optional[str] = None,
         timeout: int = 30,
@@ -581,6 +752,7 @@ class DisneyRegistrar:
             else list(DEFAULT_LEGAL_ASSERTIONS)
         )
         self.recaptcha_token = recaptcha_token
+        self.recaptcha_provider = (recaptcha_provider or "anchor").lower()
         self.recaptcha_headless = recaptcha_headless
         self.proxy = proxy
         self.timeout = timeout
@@ -741,17 +913,15 @@ class DisneyRegistrar:
             "query": Q_EXCHANGE_DEVICE_GRANT,
             "variables": {"input": {"deviceGrant": self.device_grant}},
         }
-        exch_headers = self._bamgrid_headers(login_origin=True)
-        exch_headers.pop("x-application-version", None)
-        exch_headers.pop("x-bamsdk-client-id", None)
-        exch_headers.pop("x-bamsdk-platform", None)
-        exch_headers.pop("x-bamsdk-platform-id", None)
-        exch_headers.pop("x-bamsdk-version", None)
-        exch_headers.pop("x-bamtech-wpnx-mlp-identifier", None)
-        exch_headers.pop("x-bamtech-wpnx-mlp-locale", None)
-        exch_headers.pop("x-disney-identity-client-id", None)
-        exch_headers["origin"] = LOGIN_ORIGIN
-        exch_headers["referer"] = LOGIN_ORIGIN + "/"
+        exch_headers = {
+            "accept": "*/*",
+            "content-type": "application/json",
+            "accept-language": "en-US,en;q=0.9",
+            "origin": LOGIN_ORIGIN,
+            "referer": LOGIN_ORIGIN + "/",
+            "user-agent": self.user_agent,
+            "authorization": f"Bearer {CLIENT_API_KEY}",
+        }
         try:
             self.session.post(
                 DEVICE_GRAPHQL_URL,
@@ -987,7 +1157,7 @@ class DisneyRegistrar:
                 "args": ["--no-sandbox"],
             }
             if self.proxy:
-                launch_kwargs["proxy"] = {"server": self.proxy}
+                launch_kwargs["proxy"] = playwright_proxy(self.proxy)
             browser = await p.chromium.launch(**launch_kwargs)
             try:
                 context = await browser.new_context(
@@ -1039,16 +1209,28 @@ class DisneyRegistrar:
     def get_recaptcha_token(self) -> str:
         if self.recaptcha_token:
             return self.recaptcha_token
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            token = asyncio.run(self._recaptcha_async())
-        else:
-            # Running inside an existing event loop: run in a helper thread.
-            import concurrent.futures
+        provider = (self.recaptcha_provider or "anchor").lower()
+        if provider == "anchor":
+            # Pure requests: anchor -> reload through the same session/proxy.
+            token = anchor_mint(
+                self.session,
+                action=RECAPTCHA_ACTION,
+                origin=RECAPTCHA_ORIGIN,
+                site_key=RECAPTCHA_SITE_KEY_ID,
+            )
+        elif provider == "playwright":
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                token = asyncio.run(self._recaptcha_async())
+            else:
+                # Running inside an existing event loop: run in a helper thread.
+                import concurrent.futures
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                token = ex.submit(asyncio.run, self._recaptcha_async()).result()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                    token = ex.submit(asyncio.run, self._recaptcha_async()).result()
+        else:
+            raise DisneyFlowError(f"unknown recaptcha provider: {provider}")
         self.recaptcha_token = token
         return token
 
@@ -1595,9 +1777,15 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument(
         "--recaptcha-token",
         default=None,
-        help="fresh g-recaptcha-token for action=register (skips Playwright; single account only)",
+        help="fresh g-recaptcha-token for action=register (skips minting; single account only)",
     )
-    ap.add_argument("--no-headless", action="store_true", help="run recaptcha browser headed")
+    ap.add_argument(
+        "--recaptcha-provider",
+        choices=["anchor", "playwright"],
+        default="anchor",
+        help="token mint method: anchor (pure requests, default) or playwright (optional browser)",
+    )
+    ap.add_argument("--no-headless", action="store_true", help="run playwright recaptcha browser headed")
     ap.add_argument("--proxy", default=None, help="http://user:pass@host:port")
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--out", default="tokens.json")
@@ -1636,6 +1824,7 @@ def main(argv: Optional[list] = None) -> int:
         gender=args.gender,
         marketing=marketing,
         legal_assertions=legal,
+        recaptcha_provider=args.recaptcha_provider,
         recaptcha_headless=not args.no_headless,
         timeout=args.timeout,
         device_id=args.device_id,

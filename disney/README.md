@@ -133,13 +133,31 @@ python3 disney_register.py --email user@example.com --password 'Passw0rd!23' \
   --proxy http://user:pass@host:port --out tokens.json
 ```
 
-- reCAPTCHA token: minted headlessly via Playwright by default; pass a fresh
-  token with `--recaptcha-token` to skip the browser.
+- reCAPTCHA token: minted by pure requests via the enterprise `anchor` ->
+  `reload` protobuf call by default (`--recaptcha-provider anchor`);
+  `--recaptcha-provider playwright` stays optional, and `--recaptcha-token`
+  accepts a supplied token. Playwright proxy credentials are split into
+  server/username/password.
 - `/graph/v1/device/graphql` is geofenced by egress IP (`Forbidden location`
   outside supported regions); use `--proxy` with an ID exit.
 - Additional profile fields: `--first-name`, `--last-name`, `--date-of-birth`,
   `--gender`; `--marketing` (JSON array); `--legal-assertions`.
+- `--device-id` / `--device-grant` reuse an existing device identity (skips
+  `registerDevice`).
 - `disneyregis.har` (320 MB) is gitignored; keep it locally.
+
+### Live test status (2026-12-23)
+
+- Verified through an Indonesian proxy: `registerDevice` (including
+  `exchangeDeviceGrantForAccessToken`), `/authorize` -> `interaction_token`,
+  `getUnauthenticatedAssignments`, `checkUserFlow` -> `REGISTRATION_FLOW`,
+  and `anchor` reCAPTCHA mint for action `register` (~2.2k chars).
+- `mutation register` is reached with the exact HAR payload/headers but IAM
+  answers `AUTHORIZATION_CREDENTIALS` ("The credentials are not valid.") on
+  multiple ID proxy exits. The same error appears when the registration form
+  is submitted by a real headless Chromium through the same proxy, so the
+  flow/body match the HAR and the rejection comes from the server-side risk
+  layer (likely proxy IP / reCAPTCHA score), not from the Python driver.
 
 ### Batch mode (`disney_register.py`)
 
